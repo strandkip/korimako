@@ -123,9 +123,107 @@ async function stream(address: string, port: number, query: Uint8Array,
 	}
 }
 
+/*
+ * Pipelined queries on one TCP connection (RFC 7766 section 6.2.1.1),
+ * matched to their answers by ID. Queries the server did not answer
+ * before closing are retried on fresh connections, one at a time.
+ */
+async function pipelined(address: string, port: number,
+    queries: Uint8Array[], timeoutMs: number):
+    Promise<(Uint8Array | Error)[]> {
+	const hostname = address.includes(":") ? `[${address}]` : address;
+	const where = address.includes(":") ? `[${address}]:${port}` :
+	    `${address}:${port}`;
+	const idOf = (b: Uint8Array) => (b[0] << 8) | b[1];
+	const out: (Uint8Array | Error | undefined)[] = queries.map(
+	    () => undefined);
+	const wanted = new Map(queries.map((q, i) => [idOf(q), i]));
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const socket = connect({ hostname, port },
+	    { secureTransport: "off", allowHalfOpen: false });
+	let failure: Error | null = null;
+	const work = (async () => {
+		let n = 0;
+		for (const q of queries)
+			n += q.length + 2;
+		const framed = new Uint8Array(n);
+		n = 0;
+		for (const q of queries) {
+			framed[n] = q.length >> 8;
+			framed[n + 1] = q.length & 0xff;
+			framed.set(q, n + 2);
+			n += q.length + 2;
+		}
+		const writer = socket.writable.getWriter();
+		await writer.write(framed);
+		writer.releaseLock();
+		const reader = socket.readable.getReader();
+		let buf = new Uint8Array(0);
+		let got = 0;
+		while (got < queries.length) {
+			if (buf.length >= 2) {
+				const want = ((buf[0] << 8) | buf[1]) + 2;
+				if (buf.length >= want) {
+					const msg = buf.slice(2, want);
+					buf = buf.slice(want);
+					const i = msg.length >= 2 ? wanted.get(idOf(msg)) :
+					    undefined;
+					if (i !== undefined && out[i] === undefined) {
+						out[i] = msg;
+						got++;
+					}
+					continue;
+				}
+			}
+			const { value, done } = await reader.read();
+			if (done)
+				return;
+			const next = new Uint8Array(buf.length + value.length);
+			next.set(buf);
+			next.set(value, buf.length);
+			buf = next;
+			if (buf.length > MAX_MESSAGE + 2)
+				throw new NetError(`${where} sent too much`);
+		}
+	})();
+	const timeout = new Promise<never>((_, reject) => {
+		timer = setTimeout(() => reject(new NetError(
+		    `no answer from ${where} within ${timeoutMs} ms`)),
+		    timeoutMs);
+	});
+	try {
+		await Promise.race([work, timeout]);
+	} catch (e) {
+		failure = e instanceof NetError ? e : new NetError(
+		    `TCP to ${where} failed: ` + (e instanceof Error ?
+		    e.message : String(e)).replace(/^jsg\.Error: /, ""));
+	} finally {
+		clearTimeout(timer);
+		work.catch(() => {});
+		socket.close().catch(() => {});
+	}
+	const answered = out.some((x) => x !== undefined);
+	for (let i = 0; i < queries.length; i++) {
+		if (out[i] !== undefined)
+			continue;
+		if (failure !== null && !answered) {
+			out[i] = failure;
+			continue;
+		}
+		try {
+			out[i] = await stream(address, port, queries[i], timeoutMs,
+			    false);
+		} catch (e) {
+			out[i] = e instanceof Error ? e : new NetError(String(e));
+		}
+	}
+	return out as (Uint8Array | Error)[];
+}
+
 export const workersTransport: Transport = {
 	doh,
 	tcp: (a, p, q, t) => stream(a, p, q, t, false),
+	tcpMany: pipelined,
 	tls: (a, p, q, t) => stream(a, p, q, t, true),
 	random16: () => crypto.getRandomValues(new Uint16Array(1))[0],
 	now: () => Date.now(),

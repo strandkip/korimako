@@ -1,0 +1,486 @@
+/*
+ * Copyright (c) 2026 Joe Abley
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+
+/*
+ * dns_audit against a small world of zones signed by the test itself:
+ * a root, test., and example.test., each on two servers. Each test
+ * breaks one thing and checks that the audit says so, and only so.
+ */
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { AUDITS_PER_HOUR, type Env, handleRequest } from "../src/app.ts";
+import { type AuditResult, runAudit } from "../src/audit.ts";
+import {
+	type Key, type Server, T, type ZoneSpec, Zone, dsFor, genKey, rd,
+	world,
+} from "./world.ts";
+
+interface Opts {
+	/* The servers of test. also serve example.test. */
+	shared?: boolean;
+	testAddrs?: [string, string];
+	exampleV6?: boolean;
+	exampleKeys?: Key[] | null;	/* null: unsigned */
+	exampleDS?: Uint8Array[];	/* override the DS at test. */
+	example?: Partial<ZoneSpec>;
+	exampleServers?: { [a: string]: Partial<Server> };
+	extra?: [string, number, number, Uint8Array][];
+	testExtra?: [string, number, number, Uint8Array][];
+	testNsec3?: ZoneSpec["nsec3"];
+	exampleAddrs?: [string, string];
+}
+
+const keys = {
+	root: await genKey(13), test: await genKey(13),
+	example: await genKey(13), other: await genKey(13),
+	rsa1: await genKey(5), ed: await genKey(15),
+};
+
+async function build(o: Opts = {}) {
+	const [e1, e2] = o.exampleAddrs ?? ["192.0.2.21", "198.51.100.22"];
+	const [t1, t2] = o.testAddrs ?? ["192.0.2.11", "198.51.100.12"];
+	const exKeys = o.exampleKeys === null ? [] : o.exampleKeys ??
+	    [keys.example];
+	const exSpec: ZoneSpec = {
+		apex: "example.test.",
+		keys: exKeys,
+		records: [
+			["example.test.", T.SOA, 3600, rd.SOA("ns1.example.test.",
+			    2026112801)],
+			["example.test.", T.NS, 3600, rd.NS("ns1.example.test.")],
+			["example.test.", T.NS, 3600, rd.NS("ns2.example.test.")],
+			["ns1.example.test.", T.A, 3600, rd.A(e1)],
+			["ns2.example.test.", T.A, 3600, rd.A(e2)],
+			...(o.exampleV6 ? [["ns1.example.test.", T.AAAA, 3600,
+			    rd.AAAA("2001:db8::21")] as [string, number, number,
+			    Uint8Array]] : []),
+			["www.example.test.", T.A, 300, rd.A("198.51.100.80")],
+			...(o.extra ?? []),
+		],
+		...o.example,
+	};
+	const example = await new Zone(exSpec).sign(exSpec);
+	const ds = o.exampleDS ?? await Promise.all(exKeys.filter((k) =>
+	    k.flags & 1).map((k) => dsFor("example.test.", k)));
+	const testSpec: ZoneSpec = {
+		apex: "test.",
+		keys: [keys.test],
+		nsec3: o.testNsec3,
+		records: [
+			["test.", T.SOA, 3600, rd.SOA("ns1.nic.test.", 7)],
+			["test.", T.NS, 3600, rd.NS("ns1.nic.test.")],
+			["test.", T.NS, 3600, rd.NS("ns2.nic.test.")],
+			["ns1.nic.test.", T.A, 3600, rd.A(t1)],
+			["ns2.nic.test.", T.A, 3600, rd.A(t2)],
+			["root-ns1.test.", T.A, 3600, rd.A("192.0.2.1")],
+			["root-ns2.test.", T.A, 3600, rd.A("198.51.100.2")],
+			["example.test.", T.NS, 3600, rd.NS("ns1.example.test.")],
+			["example.test.", T.NS, 3600, rd.NS("ns2.example.test.")],
+			["ns1.example.test.", T.A, 3600, rd.A(e1)],
+			["ns2.example.test.", T.A, 3600, rd.A(e2)],
+			...(o.exampleV6 ? [["ns1.example.test.", T.AAAA, 3600,
+			    rd.AAAA("2001:db8::21")] as [string, number, number,
+			    Uint8Array]] : []),
+			...ds.map((d): [string, number, number, Uint8Array] =>
+			    ["example.test.", T.DS, 3600, d]),
+			...(o.testExtra ?? []),
+		],
+	};
+	const tz = await new Zone(testSpec).sign(testSpec);
+	const rootSpec: ZoneSpec = {
+		apex: ".",
+		keys: [keys.root],
+		records: [
+			[".", T.SOA, 86400, rd.SOA("root-ns1.test.", 2026112800)],
+			[".", T.NS, 518400, rd.NS("root-ns1.test.")],
+			[".", T.NS, 518400, rd.NS("root-ns2.test.")],
+			["test.", T.NS, 172800, rd.NS("ns1.nic.test.")],
+			["test.", T.NS, 172800, rd.NS("ns2.nic.test.")],
+			["ns1.nic.test.", T.A, 172800, rd.A(t1)],
+			["ns2.nic.test.", T.A, 172800, rd.A(t2)],
+			["root-ns1.test.", T.A, 172800, rd.A("192.0.2.1")],
+			["root-ns2.test.", T.A, 172800, rd.A("198.51.100.2")],
+			["test.", T.DS, 86400, await dsFor("test.", keys.test)],
+		],
+	};
+	const root = await new Zone(rootSpec).sign(rootSpec);
+	const servers: { [a: string]: Server } = {
+		"192.0.2.1": { zones: [root], nsid: "root1" },
+		"198.51.100.2": { zones: [root] },
+		[t1]: { zones: o.shared ? [tz, example] : [tz] },
+		[t2]: { zones: o.shared ? [tz, example] : [tz] },
+		[e1]: { zones: [example], ...o.exampleServers?.[e1] },
+		[e2]: { zones: [example], ...o.exampleServers?.[e2] },
+	};
+	for (const [a, s] of Object.entries(o.exampleServers ?? {}))
+		if (servers[a] === undefined)
+			servers[a] = { zones: [example], ...s };
+	const w = world(servers, [root, tz, example]);
+	const rootDS = await dsFor(".", keys.root);
+	const hex = [...rootDS.subarray(4)].map((b) => b.toString(16)
+	    .padStart(2, "0")).join("").toUpperCase();
+	return {
+		...w, example, tz,
+		opts: {
+			hints: [
+				{ name: "root-ns1.test.", addresses: ["192.0.2.1"] },
+				{ name: "root-ns2.test.", addresses: ["198.51.100.2"] },
+			],
+			anchors: [{ keyTag: keys.root.tag, algorithm: 13,
+			    digestType: 2, digest: hex }],
+		},
+	};
+}
+
+async function audit(o: Opts = {}, args: { [k: string]: unknown } = {}):
+    Promise<AuditResult & { sent: unknown[] }> {
+	const w = await build(o);
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"], ...args }, w.opts);
+	return { ...r, sent: w.sent };
+}
+
+const codes = (r: AuditResult) => r.findings
+    .filter((f) => f.severity !== "notice").map((f) => f.code).sort();
+
+test("a healthy signed delegation is secure with nothing to report", async () => {
+	const r = await audit();
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+	assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
+	    [".", "test.", "example.test."]);
+	const ex = r.zones[2] as { mode: string; validation: string };
+	assert.equal(ex.mode, "full");
+	assert.equal(ex.validation, "secure");
+	const leaf = r.queries.filter((q) => q.zone === "example.test." &&
+	    q.qname === "www.example.test." && q.qtype === "A");
+	assert.equal(leaf.length, 2);
+	assert.ok(r.queries.some((q) => q.nsid === "root1"));
+	if (process.env.KORIMAKO_SHOW)
+		(await import("node:fs")).writeFileSync(process.env.KORIMAKO_SHOW,
+		    JSON.stringify(r, null, 1));
+});
+
+test("a serial skew between child servers is a warning", async () => {
+	const stale = await new Zone({ apex: "example.test.", keys:
+	    [keys.example], records: [
+		["example.test.", T.SOA, 3600, rd.SOA("ns1.example.test.",
+		    2026112700)],
+		["example.test.", T.NS, 3600, rd.NS("ns1.example.test.")],
+		["example.test.", T.NS, 3600, rd.NS("ns2.example.test.")],
+		["ns1.example.test.", T.A, 3600, rd.A("192.0.2.21")],
+		["ns2.example.test.", T.A, 3600, rd.A("198.51.100.22")],
+		["www.example.test.", T.A, 300, rd.A("198.51.100.81")],
+	    ] }).sign({ apex: "example.test.", records: [] });
+	const r = await audit({ exampleServers: { "198.51.100.22":
+	    { zones: [stale] } } });
+	const f = r.findings.find((x) => x.code === "serial-skew");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.match(f.message, /2026112700 from ns2\.example\.test\..*2026112801/);
+	assert.ok(codes(r).includes("answer-disagree"));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a server that refuses the child zone is lame", async () => {
+	const r = await audit({ exampleServers: { "198.51.100.22":
+	    { refuse: true } } });
+	const f = r.findings.find((x) => x.code === "lame");
+	assert.ok(f);
+	assert.ok(f.servers.every((s) => s.address === "198.51.100.22"));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a server that does not answer is reported, not fatal", async () => {
+	const r = await audit({ exampleServers: { "198.51.100.22":
+	    { silent: true } } });
+	assert.ok(codes(r).includes("no-response"));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a DS that matches no key makes the zone bogus", async () => {
+	const r = await audit({ exampleDS: [await dsFor("example.test.",
+	    keys.other)] });
+	assert.equal(r.summary.validation, "bogus");
+	const f = r.findings.find((x) => x.code === "ds-no-key");
+	assert.ok(f);
+	assert.equal(f.severity, "error");
+	assert.ok(codes(r).includes("dnskey-unsigned"));
+});
+
+test("a stale DS beside a good one is only a notice", async () => {
+	const r = await audit({ exampleDS: [await dsFor("example.test.",
+	    keys.other), await dsFor("example.test.", keys.example)] });
+	assert.equal(r.summary.validation, "secure");
+	const f = r.findings.find((x) => x.code === "ds-no-key");
+	assert.equal(f?.severity, "notice");
+});
+
+test("expired signatures are errors", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const r = await audit({ example: { inception: now - 40 * 86400,
+	    expiration: now - 86400 } });
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("dnskey-unsigned"));
+});
+
+test("signatures about to expire are warnings", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const r = await audit({ example: { inception: now - 86400,
+	    expiration: now + 2 * 86400 } });
+	assert.equal(r.summary.validation, "secure");
+	assert.ok(codes(r).includes("sig-expiring"));
+	assert.ok(!codes(r).includes("sig-expired"));
+});
+
+test("an unsigned child with an NSEC proof is insecure, and fine", async () => {
+	const r = await audit({ exampleKeys: null });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "insecure");
+});
+
+test("an unsigned child with an NSEC3 proof is insecure, and fine", async () => {
+	const r = await audit({ exampleKeys: null, testNsec3: { iterations: 0,
+	    salt: [] } });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "insecure");
+});
+
+test("NSEC3 opt-out proves an insecure delegation", async () => {
+	const r = await audit({ exampleKeys: null, testNsec3: { iterations: 0,
+	    salt: [], optOut: true } });
+	assert.equal(r.summary.validation, "insecure");
+	assert.ok(r.findings.some((f) => f.code === "nsec3-opt-out"));
+});
+
+test("NSEC3 with iterations and salt draws the RFC 9276 warning", async () => {
+	const r = await audit({ exampleKeys: null, testNsec3: { iterations: 5,
+	    salt: [0xab, 0xcd] } });
+	assert.equal(r.summary.validation, "insecure");
+	assert.ok(codes(r).includes("nsec3-parameters"));
+});
+
+test("NXDOMAIN with an NSEC proof is secure", async () => {
+	const r = await audit({}, { name: "nope.example.test" });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("NODATA with an NSEC proof is secure", async () => {
+	const r = await audit({}, { type: "TXT" });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("RSASHA1 draws the registry's MUST NOT for signing", async () => {
+	const r = await audit({ exampleKeys: [keys.rsa1] });
+	assert.equal(r.summary.validation, "secure");
+	const f = r.findings.find((x) => x.code === "algorithm-must-not-sign");
+	assert.ok(f);
+	assert.equal(f.zone, "example.test.");
+	assert.equal(f.severity, "warning");
+	assert.ok(r.findings.some((x) => x.code === "rsa-key-size"));
+});
+
+test("Ed25519 validates", async () => {
+	const r = await audit({ exampleKeys: [keys.ed] });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a SHA-1 DS draws the registry's MUST NOT for delegation", async () => {
+	const r = await audit({ exampleDS: [await dsFor("example.test.",
+	    keys.example, 1)] });
+	assert.equal(r.summary.validation, "secure");
+	assert.ok(codes(r).includes("digest-must-not-delegate"));
+});
+
+test("a child NS set that differs from the referral is a warning", async () => {
+	const r = await audit({ extra: [["example.test.", T.NS, 3600,
+	    rd.NS("ns3.example.test.")], ["ns3.example.test.", T.A, 3600,
+	    rd.A("192.0.2.23")]], exampleServers: { "192.0.2.23": {} } });
+	const f = r.findings.find((x) => x.code === "parent-child-ns-differ");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.equal(f.severity, "warning");
+	assert.match(f.message, /only the child lists ns3\.example\.test\./);
+	/* The extra server is audited too. */
+	assert.ok(r.queries.some((q) => q.address === "192.0.2.23"));
+});
+
+test("glue that differs from the child's own address is a warning", async () => {
+	const r = await audit({ testExtra: [] , extra: [] ,
+	    example: { records: [
+		["example.test.", T.SOA, 3600, rd.SOA("ns1.example.test.", 1)],
+		["example.test.", T.NS, 3600, rd.NS("ns1.example.test.")],
+		["example.test.", T.NS, 3600, rd.NS("ns2.example.test.")],
+		["ns1.example.test.", T.A, 3600, rd.A("192.0.2.21")],
+		["ns2.example.test.", T.A, 3600, rd.A("192.0.2.99")],
+		["www.example.test.", T.A, 300, rd.A("198.51.100.80")],
+	    ] } });
+	const f = r.findings.find((x) => x.code === "glue-child-differ");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.match(f.message, /198\.51\.100\.22.*192\.0\.2\.99/);
+});
+
+test("the query budget is honoured and reported", async () => {
+	const r = await audit({}, { max_queries: 12 });
+	assert.ok(r.budget.queries <= 12);
+	assert.ok(r.findings.some((f) => f.code === "budget-exhausted"));
+	assert.ok(r.sent.length <= 12);
+});
+
+test("a zone on Cloudflare addresses falls back to the resolver", async () => {
+	const r = await audit({ exampleAddrs: ["172.64.33.1", "172.64.32.1"] });
+	const ex = r.zones[2] as { via_resolver?: boolean };
+	assert.equal(ex.via_resolver, true);
+	assert.ok(r.findings.some((f) => f.code === "via-resolver"));
+	assert.ok(!r.sent.some((s) => (s as { to: string }).to
+	    .startsWith("172.64.")));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("an IPv6 blackout at the vantage point is one notice", async () => {
+	const r = await audit({ exampleV6: true }, { families: ["ipv4",
+	    "ipv6"] });
+	assert.ok(r.findings.some((f) => f.code ===
+	    "ipv6-unreachable-from-vantage"));
+	assert.ok(!codes(r).includes("no-response"),
+	    JSON.stringify(r.findings, null, 1));
+	assert.ok(r.queries.some((q) => q.address === "2001:db8::21"));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a cut served by the parent's own servers is found", async () => {
+	const r = await audit({ shared: true });
+	assert.equal(r.summary.validation, "secure",
+	    JSON.stringify(r.findings, null, 1));
+	assert.ok(r.findings.some((f) => f.code === "hidden-cut"));
+	assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
+	    [".", "test.", "example.test."]);
+});
+
+test("an apex question is still asked as the walk query", async () => {
+	const r = await audit({}, { name: "example.test", type: "SOA" });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("thorough audits every cut at every address", async () => {
+	const r = await audit({}, { thorough: true });
+	assert.ok(r.zones.every((z) => (z as { mode: string }).mode ===
+	    "full"));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("below a Cloudflare-hosted parent, cuts come from the resolver", async () => {
+	const r = await audit({ testAddrs: ["172.64.1.1", "104.16.1.1"] });
+	assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
+	    [".", "test.", "example.test."]);
+	assert.equal((r.zones[1] as { via_resolver?: boolean }).via_resolver,
+	    true);
+	/* example.test. is reachable, so it is audited directly. */
+	assert.ok(r.queries.some((q) => q.address === "192.0.2.21"));
+	assert.ok(r.queries.some((q) => q.zone === "test." &&
+	    q.qtype === "DS" && q.transport === "doh"));
+	assert.equal(r.summary.validation, "secure",
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("arguments are checked", async () => {
+	const w = await build();
+	await assert.rejects(runAudit(w.t, {}, w.opts), /name is required/);
+	await assert.rejects(runAudit(w.t, { name: "x.", type: "AXFR" },
+	    w.opts), /cannot be audited/);
+	await assert.rejects(runAudit(w.t, { name: "x.", max_queries: 5000 },
+	    w.opts), /at most 1000/);
+	await assert.rejects(runAudit(w.t, { name: "x.", families: ["ipv5"] },
+	    w.opts), /families/);
+});
+
+test("hostile responses never throw", async () => {
+	let seed = 1;
+	const rand = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff);
+	const mangle = (b: Uint8Array) => {
+		const c = Uint8Array.from(b);
+		for (let i = 0; i < 1 + rand() % 4; i++)
+			c[12 + rand() % Math.max(1, c.length - 12)] = rand() & 0xff;
+		return rand() % 5 === 0 ? c.subarray(0, rand() % c.length) : c;
+	};
+	for (let i = 0; i < 40; i++) {
+		const r = await audit({ exampleServers: {
+		    "192.0.2.21": { mangle }, "198.51.100.22": { mangle } } });
+		assert.ok(r.summary);
+	}
+});
+
+/* Through the MCP endpoint, with stand-ins for the Workers bindings. */
+async function mcp(env: Env, body: unknown) {
+	const w = await build();
+	const res = await handleRequest(new Request("https://k.test/mcp", {
+		method: "POST", headers: { "content-type": "application/json",
+		    "cf-connecting-ip": "192.0.2.200" },
+		body: JSON.stringify(body),
+	}), env, w.t);
+	return await res.json() as { result: { isError: boolean;
+	    content: { text: string }[] } }[] & { result: { isError: boolean;
+	    content: { text: string }[] } };
+}
+
+const auditCall = (id: number, args: unknown = { name: "example.test",
+    families: ["ipv4"], max_queries: 5 }) => ({ jsonrpc: "2.0", id,
+    method: "tools/call", params: { name: "dns_audit", arguments: args } });
+
+test("dns_audit runs through MCP and answers in text", async () => {
+	const j = await mcp({}, auditCall(1));
+	assert.equal(j.result.isError, false);
+	assert.match(j.result.content[0].text, /^; korimako dns_audit example\.test\. A/);
+	assert.match(j.result.content[0].text, /;; FINDINGS/);
+});
+
+test("only one dns_audit per request", async () => {
+	const j = await mcp({}, [auditCall(1), auditCall(2)]);
+	assert.equal(j[0].result.isError, false);
+	assert.equal(j[1].result.isError, true);
+	assert.match(j[1].result.content[0].text, /one dns_audit per request/);
+});
+
+test("the per-client and service-wide audit limits refuse", async () => {
+	const no = { limit: async () => ({ success: false }) };
+	let j = await mcp({ AUDIT_LIMITER: no }, auditCall(1));
+	assert.equal(j.result.isError, true);
+	assert.match(j.result.content[0].text, /6 a minute/);
+	let n = 0;
+	const audits = { idFromName: (x: string) => x, get: () => ({
+	    admit: async (limit: number) => {
+		assert.equal(limit, AUDITS_PER_HOUR);
+		return ++n <= 1;
+	    } }) };
+	j = await mcp({ AUDITS: audits }, auditCall(1));
+	assert.equal(j.result.isError, false);
+	j = await mcp({ AUDITS: audits }, auditCall(2));
+	assert.equal(j.result.isError, true);
+	assert.match(j.result.content[0].text, /service-wide/);
+});
+
+test("bad dns_audit arguments do not use up an admission", async () => {
+	let n = 0;
+	const audits = { idFromName: (x: string) => x, get: () => ({
+	    admit: async () => (n++, true) }) };
+	const j = await mcp({ AUDITS: audits }, auditCall(1, {}));
+	assert.equal(j.result.isError, true);
+	assert.equal(n, 0);
+});

@@ -122,15 +122,16 @@ test("notifications get 202 and no body", async () => {
 	assert.equal(await res.text(), "");
 });
 
-test("tools/list offers dns_query", async () => {
+test("tools/list offers dns_query and dns_audit", async () => {
 	const { t } = fake();
 	const res = await rpc(t, { jsonrpc: "2.0", id: "x",
 	    method: "tools/list" });
 	const j = await res.json() as { id: string; result: { tools:
 	    { name: string; annotations: { readOnlyHint: boolean } }[] } };
 	assert.equal(j.id, "x");
-	assert.deepEqual(j.result.tools.map((x) => x.name), ["dns_query"]);
-	assert.equal(j.result.tools[0].annotations.readOnlyHint, true);
+	assert.deepEqual(j.result.tools.map((x) => x.name),
+	    ["dns_query", "dns_audit"]);
+	assert.ok(j.result.tools.every((x) => x.annotations.readOnlyHint));
 });
 
 test("a default query goes to Cloudflare over DoH with ID 0", async () => {

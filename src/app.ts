@@ -19,10 +19,23 @@
 import { VERSION, handleRpc } from "./mcp.ts";
 import type { Transport } from "./query.ts";
 
-export interface Env {
-	/* A Workers rate limiting binding; absent in tests and wrangler dev. */
-	LIMITER?: { limit(o: { key: string }): Promise<{ success: boolean }> };
+interface RateLimit {
+	limit(o: { key: string }): Promise<{ success: boolean }>;
 }
+
+export interface Env {
+	/* Workers rate limiting bindings; absent in tests and wrangler dev. */
+	LIMITER?: RateLimit;
+	AUDIT_LIMITER?: RateLimit;
+	/* The service-wide audit counter, a Durable Object (counter.ts). */
+	AUDITS?: {
+		idFromName(name: string): unknown;
+		get(id: unknown): { admit(limit: number): Promise<boolean> };
+	};
+}
+
+/* Audits for the whole service, per hour. */
+export const AUDITS_PER_HOUR = 500;
 
 const MAX_BODY = 65536;
 
@@ -34,8 +47,10 @@ client as a remote server:
 
     POST /mcp    MCP Streamable HTTP, stateless, no authentication
 
-It offers one tool, dns_query. Queries are rate limited per client
-address. Nothing about the queries is logged or kept.
+It offers two tools: dns_query, which makes one query, and dns_audit,
+which audits a delegation chain from the root down. Both are rate
+limited per client address, and audits also for the whole service.
+Nothing about the queries is logged or kept.
 
 Source, licence and the AI-assistance disclosure:
 https://github.com/strandkip/korimako
@@ -72,8 +87,8 @@ export async function handleRequest(req: Request, env: Env,
 		return new Response("method not allowed\n", { status: 405,
 		    headers: { allow: "POST" } });
 
+	const key = req.headers.get("cf-connecting-ip") ?? "unknown";
 	if (env.LIMITER) {
-		const key = req.headers.get("cf-connecting-ip") ?? "unknown";
 		const { success } = await env.LIMITER.limit({ key });
 		if (!success)
 			return rpcError(429, -32000,
@@ -96,7 +111,28 @@ export async function handleRequest(req: Request, env: Env,
 	} catch {
 		return rpcError(400, -32700, "parse error");
 	}
-	const out = await handleRpc(t, body);
+	/*
+	 * Each audit is admitted on its own: at most one per request, so a
+	 * batch cannot multiply the subrequests, then the per-client and
+	 * service-wide limits.
+	 */
+	let audits = 0;
+	const admitAudit = async (): Promise<string | null> => {
+		if (++audits > 1)
+			return "only one dns_audit per request";
+		if (env.AUDIT_LIMITER &&
+		    !(await env.AUDIT_LIMITER.limit({ key })).success)
+			return "audit rate limit exceeded: 6 a minute per client " +
+			    "address; try again in a minute";
+		if (env.AUDITS && !(await env.AUDITS.get(env.AUDITS.idFromName(
+		    "global")).admit(AUDITS_PER_HOUR)))
+			return `the service-wide limit of ${AUDITS_PER_HOUR} ` +
+			    `audits an hour is reached; try again later`;
+		return null;
+	};
+	const cf = (req as { cf?: { colo?: unknown } }).cf;
+	const out = await handleRpc(t, body, { admitAudit,
+	    colo: typeof cf?.colo === "string" ? cf.colo : undefined });
 	if (out === null)
 		return new Response(null, { status: 202 });
 	return json(out);

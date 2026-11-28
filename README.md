@@ -14,7 +14,7 @@ answer.
 
 ## What it does
 
-It offers one tool, `dns_query`, which works like `dig`:
+It offers two tools. `dns_query` works like `dig`:
 
 | Argument   | Default      | Meaning |
 |------------|--------------|---------|
@@ -57,6 +57,32 @@ Worker also cannot open TCP to Cloudflare's own addresses, so neither
 (`*.ns.cloudflare.com`) can be asked directly; use a resolver instead.
 
 Zone transfers are not supported.
+
+## The audit
+
+`dns_audit` checks a delegation from the root down to a name. At every
+zone cut it asks every parent and child server, at every address, over
+TCP, and compares the referrals with the child apex, the servers with
+each other, and the answers for the name. It validates DNSSEC itself,
+from the root trust anchors, and judges algorithms and digests by the
+IANA registries of RFC 9904. The result is a list of findings, each
+pointing at the raw responses that show it.
+
+| Argument        | Default | Meaning |
+|-----------------|---------|---------|
+| `name`          | (required) | The name to audit. |
+| `type`          | `A`     | The type to ask for at the end. |
+| `thorough`      | `false` | Ask every root and TLD server too, not a sample. |
+| `families`      | both    | `ipv4`, `ipv6` or both. |
+| `max_queries`   | `300`   | The query budget, up to 1,000. |
+| `time_limit_ms` | `25000` | The time budget, up to 60,000. |
+| `format`        | `text`  | `text` or `json`. |
+
+Name servers on Cloudflare's addresses cannot be reached from a
+Worker; those zones are asked through 1.1.1.1 and marked as not
+authoritative. Audits are limited to six a minute per client, one per
+request, and 500 an hour for the whole service. See
+[decision 0005](docs/decisions/0005-dns-audit.md).
 
 ## Using it
 

@@ -1,0 +1,24 @@
+# Once a week, regenerates src/registry.ts and fails if IANA, the root
+# hints or Cloudflare's prefixes have changed since the snapshot. On a
+# failure, run `make registry` and open a pull request with the diff.
+
+name: Registry
+
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: make registry
+      - run: git diff --exit-code src/registry.ts

@@ -1,0 +1,2019 @@
+/*
+ * Copyright (c) 2026 Joe Abley
+ *
+ * Permission to use, copy, modify, and distribute this software for any
+ * purpose with or without fee is hereby granted, provided that the above
+ * copyright notice and this permission notice appear in all copies.
+ *
+ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+ * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+ * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+ */
+
+
+/*
+ * dns_audit: walk from the root to a name, ask every relevant
+ * authoritative server at every address, and report what is broken or
+ * inconsistent. The design is in docs/decisions/0005-dns-audit.md.
+ *
+ * The walk sends the full name and type to each zone's servers, as a
+ * non-minimising iterative resolver would, and follows referrals. Each
+ * cut is then audited from both sides: the parent's referral (NS, glue,
+ * DS or its denial) and the child's apex (SOA, NS, DNSKEY, CDS,
+ * CDNSKEY). By default the final zone and its parent are audited at
+ * every address and the cuts above are sampled.
+ */
+
+import { className, rcodeName, typeName, typeNumber } from "./constants.ts";
+import {
+	type DNSKEY, type DS, type Denial, KeyCache, type NSEC, type NSEC3,
+	type Name, type RRSIG, algorithmKnown, digestSupported,
+	dsMatches, isSubdomain, lowerName, ownerOf, parseDNSKEY, parseDS,
+	parseNSEC, parseNSEC3, parseRRSIG, proveNSEC, proveNSEC3,
+	proveWildcard, rsaBits, sameName, serialCompare, sigWindow,
+	signedData, verifySig,
+} from "./dnssec.ts";
+import { RESOLVERS, type Transport, isIPv6 } from "./query.ts";
+import {
+	ALGORITHMS, ALGORITHMS_UPDATED, CLOUDFLARE_PREFIXES, DIGESTS,
+	DIGESTS_UPDATED, ROOT_HINTS, ROOT_HINTS_VERSION, TRUST_ANCHORS,
+} from "./registry.ts";
+import {
+	DnsInputError, DnsParseError, type Message, type Record,
+	decodeMessage, encodeQuery, hex, nameText, parseName,
+} from "./wire.ts";
+
+/* The limits from the design, section "Limits". */
+export const LIMITS = {
+	queries: 300, queriesMax: 1000,
+	timeMs: 25000, timeMaxMs: 60000,
+	queryTimeoutMs: 3000,
+	parallel: 6,
+	cuts: 10,
+	perAddress: 8,
+	rootSample: 4,
+	expiringSeconds: 4 * 86400,
+};
+
+const T = {
+	A: 1, NS: 2, CNAME: 5, SOA: 6, DNAME: 39, AAAA: 28, DS: 43,
+	RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, NSEC3PARAM: 51,
+	CDS: 59, CDNSKEY: 60,
+};
+
+const RESOLVER = "resolver:1.1.1.1";
+
+export type Severity = "error" | "warning" | "notice";
+export type State = "secure" | "insecure" | "bogus" | "indeterminate";
+
+export interface Finding {
+	code: string;
+	severity: Severity;
+	zone: string;
+	message: string;
+	servers: { name: string; address: string }[];
+	evidence: string[];
+	reference?: string;
+}
+
+export interface AuditArgs {
+	name?: unknown;
+	type?: unknown;
+	thorough?: unknown;
+	families?: unknown;
+	max_queries?: unknown;
+	time_limit_ms?: unknown;
+}
+
+export interface AuditOptions {
+	colo?: string;
+	limits?: Partial<typeof LIMITS>;
+	/* Stand-ins for the root hints and trust anchors, for the tests. */
+	hints?: { name: string; addresses: string[] }[];
+	anchors?: typeof TRUST_ANCHORS;
+}
+
+type Source = "hints" | "glue" | "child" | "resolver";
+type Reach = "tcp" | "unreachable-from-vantage" | "no-response" |
+    "via-resolver" | "not-asked";
+
+interface Addr {
+	address: string;
+	family: 4 | 6;
+	source: Source;
+	reach: Reach;
+}
+
+interface Server {
+	name: string;
+	addresses: Addr[];
+	inParent: boolean;
+	inChild: boolean;
+}
+
+type Role = "parent" | "child" | "glue" | "resolver";
+
+interface Rec {
+	id: string;
+	zone: Zone;
+	role: Role;
+	server: string;
+	address: string;
+	qname: Name;
+	qtype: number;
+	transport: "tcp" | "doh";
+	rttMs?: number;
+	error?: string;
+	unreachable?: boolean;
+	skipped?: string;
+	msg?: Message;
+	response?: string;
+	/* Filled in by validation: NSEC and NSEC3 records whose RRSIGs held. */
+	nsec?: NSEC[];
+	nsec3?: NSEC3[];
+	/* RRsets in this response that validated, by "owner/type". */
+	valid?: Set<string>;
+	state?: State;
+}
+
+interface Zone {
+	name: Name;
+	text: string;
+	parent: Zone | null;
+	servers: Server[];
+	mode: "sampled" | "full";
+	viaResolver: boolean;
+	hidden: boolean;	/* parent and child answered by the same servers */
+	state?: State;
+	keys: DNSKEY[];
+	algorithms: Set<number>;
+	dsSeen: DS[];
+	done: Set<string>;
+}
+
+class Budget {
+	used = 0;
+	skipped = new Map<string, number>();
+	perAddr = new Map<string, number>();
+	readonly max: number;
+	readonly deadline: number;
+	readonly now: () => number;
+
+	constructor(max: number, deadline: number, now: () => number) {
+		this.max = max;
+		this.deadline = deadline;
+		this.now = now;
+	}
+
+	take(address: string, perAddress: number): string | null {
+		if (this.now() >= this.deadline)
+			return "time limit";
+		if (this.used >= this.max)
+			return "query budget";
+		const n = this.perAddr.get(address) ?? 0;
+		if (n >= perAddress)
+			return "per-address limit";
+		this.used++;
+		this.perAddr.set(address, n + 1);
+		return null;
+	}
+
+	skip(why: string): void {
+		this.skipped.set(why, (this.skipped.get(why) ?? 0) + 1);
+	}
+}
+
+function parsePrefix(p: string): { bytes: Uint8Array; len: number } {
+	const [a, l] = p.split("/");
+	return { bytes: addrBytes(a), len: Number(l) };
+}
+
+export function addrBytes(a: string): Uint8Array {
+	if (!a.includes(":"))
+		return Uint8Array.from(a.split(".").map(Number));
+	const [h, t] = a.split("::");
+	const g = (s: string | undefined) => s ? s.split(":")
+	    .map((x) => parseInt(x, 16)) : [];
+	const head = g(h), tail = g(t);
+	const groups = t === undefined ? head : [...head,
+	    ...Array(8 - head.length - tail.length).fill(0), ...tail];
+	const out = new Uint8Array(16);
+	groups.forEach((v, i) => {
+		out[2 * i] = v >> 8;
+		out[2 * i + 1] = v & 0xff;
+	});
+	return out;
+}
+
+function inPrefix(a: Uint8Array, p: { bytes: Uint8Array; len: number }):
+    boolean {
+	if (a.length !== p.bytes.length)
+		return false;
+	for (let i = 0; i < p.len; i++) {
+		const bit = 0x80 >> (i % 8);
+		if ((a[i >> 3] & bit) !== (p.bytes[i >> 3] & bit))
+			return false;
+	}
+	return true;
+}
+
+const CF = CLOUDFLARE_PREFIXES.map(parsePrefix);
+
+export function isCloudflare(address: string): boolean {
+	const b = addrBytes(address);
+	return CF.some((p) => inPrefix(b, p));
+}
+
+function key(owner: Name, type: number): string {
+	return `${nameText(owner)}/${type}`;
+}
+
+function rrLine(rr: Record): string {
+	return `${rr.name} ${rr.ttl} ${className(rr.class)} ` +
+	    `${typeName(rr.type)} ${rr.rdata}`;
+}
+
+function nsidText(m: Message): string | undefined {
+	const o = m.edns?.options.find((x) => x.code === 3);
+	if (o === undefined || o.data.length === 0)
+		return undefined;
+	const t = String.fromCharCode(...o.data);
+	return /^[\x20-\x7e]*$/.test(t) ? t : hex(o.data);
+}
+
+function flagList(m: Message): string[] {
+	const h = m.header, f: string[] = [];
+	for (const [k, v] of [["qr", h.qr], ["aa", h.aa], ["tc", h.tc],
+	    ["rd", h.rd], ["ra", h.ra], ["ad", h.ad], ["cd", h.cd]] as const)
+		if (v)
+			f.push(k);
+	return f;
+}
+
+/* The records of one RRset in a section, and the RRSIGs over it. */
+interface Set_ {
+	owner: Name;
+	type: number;
+	rrs: Record[];
+	sigs: { rr: Record; sig: RRSIG }[];
+}
+
+function rrsets(records: Record[]): Set_[] {
+	const sets = new Map<string, Set_>();
+	const sigs: { rr: Record; sig: RRSIG }[] = [];
+	for (const rr of records) {
+		if (rr.class !== 1 || rr.wire === undefined)
+			continue;
+		if (rr.type === T.RRSIG) {
+			const s = parseRRSIG(rr.wire);
+			if (s !== null)
+				sigs.push({ rr, sig: s });
+			continue;
+		}
+		const o = ownerOf(rr), k = key(o, rr.type);
+		let s = sets.get(k);
+		if (s === undefined) {
+			s = { owner: o, type: rr.type, rrs: [], sigs: [] };
+			sets.set(k, s);
+		}
+		s.rrs.push(rr);
+	}
+	for (const x of sigs) {
+		const s = sets.get(key(ownerOf(x.rr), x.sig.typeCovered));
+		if (s !== undefined)
+			s.sigs.push(x);
+	}
+	return [...sets.values()];
+}
+
+function rdataSet(rrs: Record[]): string[] {
+	return [...new Set(rrs.map((r) => r.rdata.toLowerCase()))].sort();
+}
+
+const SEVERITY_ORDER: { [s in Severity]: number } =
+    { error: 0, warning: 1, notice: 2 };
+const STATE_ORDER: { [s in State]: number } =
+    { secure: 0, insecure: 1, indeterminate: 2, bogus: 3 };
+
+function worst(states: State[]): State {
+	return states.reduce((a, b) => STATE_ORDER[b] > STATE_ORDER[a] ? b : a,
+	    "secure" as State);
+}
+
+class Audit {
+	readonly t: Transport;
+	readonly qname: Name;
+	readonly qtype: number;
+	readonly thorough: boolean;
+	readonly families: Set<4 | 6>;
+	readonly limits: typeof LIMITS;
+	readonly budget: Budget;
+	readonly started: number;
+	readonly cache = new KeyCache();
+	readonly recs: Rec[] = [];
+	readonly responses = new Map<string, string>();
+	readonly responseList: [string, unknown][] = [];
+	readonly findings = new Map<string, Finding>();
+	readonly zones: Zone[] = [];
+	final: Zone | null = null;
+	stopped: string | null = null;
+	hints = ROOT_HINTS;
+	anchors = TRUST_ANCHORS;
+
+	constructor(t: Transport, qname: Name, qtype: number, thorough: boolean,
+	    families: Set<4 | 6>, limits: typeof LIMITS, maxQueries: number,
+	    timeMs: number) {
+		this.t = t;
+		this.qname = lowerName(qname);
+		this.qtype = qtype;
+		this.thorough = thorough;
+		this.families = families;
+		this.limits = limits;
+		this.started = t.now();
+		this.budget = new Budget(maxQueries, this.started + timeMs,
+		    () => t.now());
+	}
+
+	/* Findings with the same code, zone and message are merged. */
+	find(code: string, severity: Severity, zone: Zone | string,
+	    message: string, recs: Rec[] = [], reference?: string): void {
+		const z = typeof zone === "string" ? zone : zone.text;
+		const k = `${code}|${z}|${message}`;
+		let f = this.findings.get(k);
+		if (f === undefined) {
+			f = { code, severity, zone: z, message, servers: [],
+			    evidence: [], ...(reference ? { reference } : {}) };
+			this.findings.set(k, f);
+		}
+		if (SEVERITY_ORDER[severity] < SEVERITY_ORDER[f.severity])
+			f.severity = severity;
+		for (const r of recs) {
+			if (!f.evidence.includes(r.id))
+				f.evidence.push(r.id);
+			if (!f.servers.some((s) => s.name === r.server &&
+			    s.address === r.address))
+				f.servers.push({ name: r.server, address: r.address });
+		}
+	}
+
+	zone(name: Name, parent: Zone | null): Zone {
+		const z: Zone = {
+			name: lowerName(name), text: nameText(name), parent,
+			servers: [], mode: "sampled", viaResolver: false,
+			hidden: false, keys: [], algorithms: new Set(),
+			dsSeen: [], done: new Set(),
+		};
+		this.zones.push(z);
+		return z;
+	}
+
+	addAddress(s: Server, address: string, source: Source): void {
+		const a = address.toLowerCase();
+		if (s.addresses.some((x) => x.address === a))
+			return;
+		const family = isIPv6(a) ? 6 : 4;
+		s.addresses.push({ address: a, family, source,
+		    reach: isCloudflare(a) ? "unreachable-from-vantage" :
+		    "not-asked" });
+	}
+
+	server(z: Zone, name: string): Server {
+		const n = name.toLowerCase();
+		let s = z.servers.find((x) => x.name === n);
+		if (s === undefined) {
+			s = { name: n, addresses: [], inParent: false,
+			    inChild: false };
+			z.servers.push(s);
+		}
+		return s;
+	}
+
+	/* ---- Sending queries ---- */
+
+	record(r: Rec, raw: Uint8Array | null, err: string | null,
+	    id: number, rtt: number): void {
+		r.rttMs = rtt;
+		if (err !== null) {
+			r.error = err;
+			return;
+		}
+		try {
+			const m = decodeMessage(raw as Uint8Array);
+			if (!m.header.qr)
+				r.error = "the response does not have QR set";
+			else if (m.header.id !== id)
+				r.error = `response ID ${m.header.id} for query ` +
+				    `ID ${id}`;
+			else {
+				r.msg = m;
+				const obj = {
+					rcode: rcodeName(m.rcode),
+					flags: flagList(m),
+					answer: m.answer.map(rrLine),
+					authority: m.authority.map(rrLine),
+					additional: m.additional.map(rrLine),
+					edns: m.edns !== null,
+				};
+				const s = JSON.stringify(obj);
+				let rid = this.responses.get(s);
+				if (rid === undefined) {
+					rid = `r${this.responses.size + 1}`;
+					this.responses.set(s, rid);
+					this.responseList.push([rid, obj]);
+				}
+				r.response = rid;
+			}
+		} catch (e) {
+			if (!(e instanceof DnsParseError))
+				throw e;
+			r.error = `malformed response: ${e.message}`;
+		}
+	}
+
+	newRec(z: Zone, role: Role, server: string, address: string,
+	    qname: Name, qtype: number, transport: "tcp" | "doh"): Rec {
+		const r: Rec = { id: `q${this.recs.length + 1}`, zone: z, role,
+		    server, address, qname: lowerName(qname), qtype, transport };
+		this.recs.push(r);
+		return r;
+	}
+
+	/* Over DoH to 1.1.1.1, with RD, CD and DO set. */
+	async viaResolver(z: Zone, role: Role, qname: Name, qtype: number):
+	    Promise<Rec> {
+		const r = this.newRec(z, role, RESOLVER, "1.1.1.1", qname, qtype,
+		    "doh");
+		const why = this.budget.take("doh", Infinity);
+		if (why !== null) {
+			r.skipped = why;
+			this.budget.skip(why);
+			return r;
+		}
+		const q = encodeQuery({ id: 0, name: qname, type: qtype, class: 1,
+		    rd: true, cd: true, ad: false, edns: true, do: true,
+		    udpSize: 1232, nsid: false });
+		const start = this.t.now();
+		try {
+			const raw = await this.t.doh(RESOLVERS.cloudflare, q,
+			    this.limits.queryTimeoutMs);
+			this.record(r, raw, null, 0, this.t.now() - start);
+		} catch (e) {
+			this.record(r, null, e instanceof Error ? e.message :
+			    String(e), 0, this.t.now() - start);
+		}
+		return r;
+	}
+
+	/*
+	 * Send a list of queries to one address, pipelined on one TCP
+	 * connection where the transport can.
+	 */
+	async batch(z: Zone, s: Server, a: Addr,
+	    jobs: { role: Role; qname: Name; qtype: number }[]): Promise<Rec[]> {
+		const recs: Rec[] = [];
+		const ids: number[] = [];
+		const queries: Uint8Array[] = [];
+		for (const j of jobs) {
+			const r = this.newRec(z, j.role, s.name, a.address, j.qname,
+			    j.qtype, "tcp");
+			if (a.reach === "unreachable-from-vantage") {
+				r.unreachable = true;
+				r.error = "Cloudflare address: a Worker cannot " +
+				    "connect to it";
+				continue;
+			}
+			const why = this.budget.take(a.address,
+			    this.limits.perAddress);
+			if (why !== null) {
+				r.skipped = why;
+				this.budget.skip(why);
+				continue;
+			}
+			let id = this.t.random16();
+			while (ids.includes(id))
+				id = (id + 1) & 0xffff;
+			ids.push(id);
+			queries.push(encodeQuery({ id, name: j.qname, type: j.qtype,
+			    class: 1, rd: false, cd: false, ad: false, edns: true,
+			    do: true, udpSize: 1232, nsid: true }));
+			recs.push(r);
+		}
+		if (recs.length === 0)
+			return recs;
+		const start = this.t.now();
+		const timeout = this.limits.queryTimeoutMs;
+		let out: (Uint8Array | Error)[];
+		if (this.t.tcpMany !== undefined)
+			out = await this.t.tcpMany(a.address, 53, queries, timeout);
+		else {
+			out = [];
+			for (const q of queries) {
+				try {
+					out.push(await this.t.tcp(a.address, 53, q, timeout));
+				} catch (e) {
+					out.push(e instanceof Error ? e : new Error(String(e)));
+				}
+			}
+		}
+		const rtt = this.t.now() - start;
+		recs.forEach((r, i) => {
+			const o = out[i];
+			if (o instanceof Error)
+				this.record(r, null, o.message, ids[i], rtt);
+			else
+				this.record(r, o, null, ids[i], rtt);
+		});
+		if (recs.some((r) => r.msg !== undefined))
+			a.reach = "tcp";
+		else if (a.reach === "not-asked")
+			a.reach = "no-response";
+		return recs;
+	}
+
+	/* Run per-address batches, at most limits.parallel at once. */
+	async run(tasks: (() => Promise<unknown>)[]): Promise<void> {
+		let next = 0;
+		const worker = async () => {
+			while (next < tasks.length)
+				await tasks[next++]();
+		};
+		await Promise.all(Array.from({ length: Math.min(
+		    this.limits.parallel, tasks.length) }, worker));
+	}
+
+	addresses(z: Zone): { s: Server; a: Addr }[] {
+		const out: { s: Server; a: Addr }[] = [];
+		for (const s of z.servers)
+			for (const a of s.addresses)
+				if (this.families.has(a.family))
+					out.push({ s, a });
+		return out;
+	}
+
+	/* The apex and walk queries for one zone, sampled or in full. */
+	async queryZone(z: Zone, mode: "sampled" | "full"): Promise<void> {
+		if (z.viaResolver) {
+			const types = [T.SOA, T.NS, T.DNSKEY];
+			if (mode === "full" && z.parent !== null)
+				types.push(T.CDS, T.CDNSKEY);
+			const jobs: [Name, number][] = types.map((t) => [z.name, t]);
+			jobs.push([this.qname, this.qtype]);
+			const pending: Promise<Rec>[] = [];
+			for (const [n, t] of jobs) {
+				const role: Role = n === this.qname ? "parent" : "child";
+				const k = `doh|${role}|${nameText(n)}|${t}`;
+				if (z.done.has(k))
+					continue;
+				z.done.add(k);
+				pending.push(this.viaResolver(z, role, n, t));
+			}
+			await Promise.all(pending);
+			return;
+		}
+		const all = this.addresses(z);
+		const apex = [T.SOA, T.NS, T.DNSKEY];
+		if (mode === "full" && z.parent !== null &&
+		    (this.thorough || z === this.final))
+			apex.push(T.CDS, T.CDNSKEY);
+		const plan = new Map<Addr, { s: Server; jobs: { role: Role;
+		    qname: Name; qtype: number }[] }>();
+		const add = (s: Server, a: Addr, role: Role, qname: Name,
+		    qtype: number) => {
+			const k = `${a.address}|${role}|${nameText(qname)}|${qtype}`;
+			if (z.done.has(k))
+				return;
+			z.done.add(k);
+			let p = plan.get(a);
+			if (p === undefined) {
+				p = { s, jobs: [] };
+				plan.set(a, p);
+			}
+			p.jobs.push({ role, qname, qtype });
+		};
+		if (mode === "full") {
+			for (const { s, a } of all) {
+				for (const t of apex)
+					add(s, a, "child", z.name, t);
+				add(s, a, "parent", this.qname, this.qtype);
+			}
+		} else {
+			/* Reachable addresses first, one per server for the walk. */
+			const usable = all.filter(({ a }) =>
+			    a.reach !== "unreachable-from-vantage");
+			let servers = z.servers.filter((s) => usable.some((u) =>
+			    u.s === s));
+			if (z.parent === null && servers.length >
+			    this.limits.rootSample) {
+				const step = servers.length / this.limits.rootSample;
+				servers = Array.from({ length: this.limits.rootSample },
+				    (_, i) => servers[Math.floor(i * step)]);
+			}
+			for (const s of servers) {
+				const u = usable.find((x) => x.s === s);
+				if (u !== undefined)
+					add(s, u.a, "parent", this.qname, this.qtype);
+			}
+			const seen = new Set<Server>();
+			let n = 0;
+			for (const u of usable) {
+				if (n >= 2 || seen.has(u.s))
+					continue;
+				seen.add(u.s);
+				n++;
+				for (const t of apex)
+					add(u.s, u.a, "child", z.name, t);
+			}
+		}
+		/* The walk query goes first, so a short budget still walks. */
+		await this.run([...plan].map(([a, p]) => () => this.batch(z, p.s,
+		    a, [...p.jobs].sort((x, y) => (x.role === "parent" ? 0 : 1) -
+		    (y.role === "parent" ? 0 : 1)))));
+	}
+
+	/* ---- The walk ---- */
+
+	/*
+	 * What one response to the walk query at zone z says: a referral to
+	 * a cut below z, an answer from z, or a server that is not
+	 * authoritative for z.
+	 */
+	classify(r: Rec, z: Zone): { kind: "referral"; cut: Name } |
+	    { kind: "answer" } | { kind: "lame"; why: string } |
+	    { kind: "none" } {
+		const m = r.msg;
+		if (m === undefined)
+			return { kind: "none" };
+		const rc = m.rcode;
+		if (r.transport === "doh")
+			return rc === 0 || rc === 3 ? { kind: "answer" } :
+			    { kind: "lame", why: `${rcodeName(rc)} from the resolver` };
+		if (rc !== 0 && rc !== 3)
+			return { kind: "lame", why: rcodeName(rc) };
+		if (m.header.aa)
+			return { kind: "answer" };
+		const ns = m.authority.filter((x) => x.type === T.NS);
+		if (m.answer.length === 0 && ns.length > 0) {
+			const cut = ownerOf(ns[0]);
+			if (isSubdomain(cut, z.name) && !sameName(cut, z.name) &&
+			    isSubdomain(this.qname, cut))
+				return { kind: "referral", cut };
+			return { kind: "lame", why: `a referral to ${nameText(cut)}, ` +
+			    `which is not below ${z.text}` };
+		}
+		if (m.answer.length > 0)
+			return { kind: "lame", why: "an answer without AA set" };
+		return { kind: "lame", why: "a response without AA set " +
+		    "and without a referral" };
+	}
+
+	walkRecs(z: Zone): Rec[] {
+		return this.recs.filter((r) => r.zone === z &&
+		    r.role === "parent" && sameName(r.qname, this.qname) &&
+		    r.qtype === this.qtype);
+	}
+
+	/*
+	 * A cut hidden from the walk because the same server serves parent
+	 * and child, or because the answer came from a resolver: the SOA
+	 * owner of a negative answer, or the signer of a positive one, lies
+	 * below z.
+	 */
+	hiddenCut(r: Rec, z: Zone): Name | null {
+		const m = r.msg;
+		if (m === undefined)
+			return null;
+		let best: Name | null = null;
+		const consider = (n: Name) => {
+			if (isSubdomain(n, z.name) && !sameName(n, z.name) &&
+			    isSubdomain(this.qname, n) &&
+			    (best === null || n.length > best.length))
+				best = n;
+		};
+		for (const rr of m.authority)
+			if (rr.type === T.SOA)
+				consider(ownerOf(rr));
+		for (const rr of [...m.answer, ...m.authority])
+			if (rr.type === T.RRSIG && rr.wire !== undefined) {
+				const s = parseRRSIG(rr.wire);
+				if (s !== null && s.typeCovered !== T.DS)
+					consider(s.signer);
+			}
+		return best;
+	}
+
+	async walk(): Promise<void> {
+		const root = this.zone([], null);
+		for (const h of this.hints) {
+			const s = this.server(root, h.name);
+			s.inParent = true;
+			for (const a of h.addresses)
+				this.addAddress(s, a, "hints");
+		}
+		let z = root;
+		for (let depth = 0; ; depth++) {
+			if (depth >= this.limits.cuts) {
+				this.stopped = `more than ${this.limits.cuts} zone cuts`;
+				break;
+			}
+			await this.queryZone(z, "sampled");
+			const next = await this.step(z);
+			if (next === null)
+				break;
+			z = next;
+		}
+		this.final = z;
+		const full = this.thorough ? this.zones :
+		    [z, ...(z.parent ? [z.parent] : [])];
+		for (const f of full)
+			f.mode = "full";
+		for (const f of full)
+			await this.queryZone(f, "full");
+		for (const f of this.zones)
+			await this.childOnlyServers(f);
+		for (const f of full)
+			await this.glueChecks(f);
+	}
+
+	async step(z: Zone): Promise<Zone | null> {
+		const recs = this.walkRecs(z);
+		const cuts = new Map<string, { cut: Name; recs: Rec[] }>();
+		const answers: Rec[] = [];
+		for (const r of recs) {
+			const c = this.classify(r, z);
+			if (c.kind === "referral") {
+				const k = nameText(c.cut);
+				const e = cuts.get(k) ?? { cut: c.cut, recs: [] };
+				e.recs.push(r);
+				cuts.set(k, e);
+			} else if (c.kind === "answer")
+				answers.push(r);
+		}
+		if (cuts.size > 0) {
+			const list = [...cuts.values()].sort((a, b) =>
+			    b.recs.length - a.recs.length);
+			if (list.length > 1)
+				this.find("parent-ns-disagree", "warning", z,
+				    `servers of ${z.text} refer to different cuts: ` +
+				    list.map((x) => nameText(x.cut)).join(", "),
+				    list.flatMap((x) => x.recs));
+			return this.child(z, list[0].cut, list[0].recs);
+		}
+		/* Look for a cut the answers reveal. */
+		let hidden: Name | null = null;
+		for (const r of answers) {
+			const h = this.hiddenCut(r, z);
+			if (h !== null && (hidden === null || h.length >
+			    (hidden as Name).length))
+				hidden = h;
+		}
+		if (hidden !== null)
+			return this.hiddenChild(z, hidden, answers);
+		if (answers.length === 0) {
+			this.stopped = `no server of ${z.text} gave a usable ` +
+			    `answer to the walk query`;
+			this.find("no-usable-answer", "error", z, this.stopped, recs);
+		}
+		return null;
+	}
+
+	/* The child zone from a referral, with its servers and glue. */
+	async child(p: Zone, cut: Name, recs: Rec[]): Promise<Zone> {
+		const c = this.zone(cut, p);
+		for (const r of recs) {
+			const m = r.msg as Message;
+			for (const rr of m.authority)
+				if (rr.type === T.NS && sameName(ownerOf(rr), c.name)) {
+					const s = this.server(c, String(rr.fields?.target ??
+					    rr.rdata));
+					s.inParent = true;
+				}
+			for (const rr of m.additional)
+				if ((rr.type === T.A || rr.type === T.AAAA) &&
+				    typeof rr.fields?.address === "string") {
+					const s = c.servers.find((x) =>
+					    x.name === rr.name.toLowerCase());
+					if (s !== undefined)
+						this.addAddress(s, rr.fields.address, "glue");
+				}
+		}
+		await this.resolveMissing(c);
+		this.useResolverIfNeeded(c);
+		return c;
+	}
+
+	/* A cut seen only in an answer: find its servers and DS. */
+	async hiddenChild(p: Zone, cut: Name, answers: Rec[]): Promise<Zone> {
+		const c = this.zone(cut, p);
+		c.hidden = true;
+		const r0 = answers[0];
+		let ns: Rec;
+		if (r0.transport === "doh")
+			ns = await this.viaResolver(c, "child", cut, T.NS);
+		else {
+			const s = p.servers.find((x) => x.name === r0.server) as Server;
+			const a = s.addresses.find((x) => x.address === r0.address) as
+			    Addr;
+			[ns] = await this.batch(c, s, a, [{ role: "child", qname: cut,
+			    qtype: T.NS }]);
+		}
+		/* The DS, from the parent side. */
+		if (p.viaResolver)
+			await this.viaResolver(p, "parent", cut, T.DS);
+		else {
+			const tasks = this.addresses(p).filter(({ a }) => a.reach ===
+			    "tcp").slice(0, 2).map(({ s, a }) => () => this.batch(p, s,
+			    a, [{ role: "parent", qname: cut, qtype: T.DS }]));
+			await this.run(tasks);
+		}
+		for (const rr of ns.msg?.answer ?? [])
+			if (rr.type === T.NS && sameName(ownerOf(rr), c.name))
+				this.server(c, String(rr.fields?.target ??
+				    rr.rdata)).inChild = true;
+		for (const rr of ns.msg?.additional ?? [])
+			if ((rr.type === T.A || rr.type === T.AAAA) &&
+			    typeof rr.fields?.address === "string") {
+				const s = c.servers.find((x) =>
+				    x.name === rr.name.toLowerCase());
+				if (s !== undefined)
+					this.addAddress(s, rr.fields.address, "child");
+			}
+		this.find("hidden-cut", "notice", c, `the cut at ${c.text} was ` +
+		    `not seen as a referral: ${r0.transport === "doh" ?
+		    "the answer came from a resolver" : "the same servers " +
+		    "answer for both sides"}`, [r0]);
+		await this.resolveMissing(c);
+		this.useResolverIfNeeded(c);
+		return c;
+	}
+
+	/* Addresses for NS names that came without any, from 1.1.1.1. */
+	async resolveMissing(z: Zone): Promise<void> {
+		const work: Promise<void>[] = [];
+		for (const s of z.servers) {
+			if (s.addresses.length > 0)
+				continue;
+			const n = parseName(s.name);
+			work.push((async () => {
+				const rs = await Promise.all([T.A, T.AAAA].filter((t) =>
+				    this.families.has(t === T.A ? 4 : 6)).map((t) =>
+				    this.viaResolver(z, "resolver", n, t)));
+				for (const r of rs)
+					for (const rr of r.msg?.answer ?? []) {
+						if (rr.type === T.CNAME && sameName(ownerOf(rr),
+						    lowerName(n)))
+							this.find("ns-is-alias", "warning", z,
+							    `${s.name} is an alias`, [r],
+							    "RFC 2181 section 10.3");
+						if ((rr.type === T.A || rr.type === T.AAAA) &&
+						    typeof rr.fields?.address === "string")
+							this.addAddress(s, rr.fields.address,
+							    "resolver");
+					}
+				if (s.addresses.length === 0)
+					this.find("ns-no-address", "error", z,
+					    `${s.name} has no A or AAAA records; audit ` +
+					    `its own zone to see why`, rs);
+			})());
+		}
+		await Promise.all(work);
+	}
+
+	useResolverIfNeeded(z: Zone): void {
+		const all = this.addresses(z);
+		if (all.length > 0 && all.some((x) =>
+		    x.a.reach !== "unreachable-from-vantage"))
+			return;
+		if (all.length === 0)
+			return;
+		z.viaResolver = true;
+		this.find("via-resolver", "notice", z, `every server of ${z.text} ` +
+		    `is on Cloudflare, which a Worker cannot reach, so its data ` +
+		    `came from 1.1.1.1 and is not authoritative; TTLs are the ` +
+		    `resolver's and the parent's referral was not seen`);
+	}
+
+	/* Servers the child lists at its apex that the parent does not. */
+	async childOnlyServers(z: Zone): Promise<void> {
+		if (z.viaResolver)
+			return;
+		const added: Server[] = [];
+		for (const r of this.recs) {
+			if (r.zone !== z || r.role !== "child" || r.qtype !== T.NS ||
+			    r.msg === undefined || !r.msg.header.aa)
+				continue;
+			for (const rr of r.msg.answer)
+				if (rr.type === T.NS && sameName(ownerOf(rr), z.name)) {
+					const name = String(rr.fields?.target ?? rr.rdata)
+					    .toLowerCase();
+					const s = this.server(z, name);
+					if (!s.inChild && !s.inParent)
+						added.push(s);
+					s.inChild = true;
+				}
+			for (const rr of r.msg.additional)
+				if ((rr.type === T.A || rr.type === T.AAAA) &&
+				    typeof rr.fields?.address === "string") {
+					const s = added.find((x) =>
+					    x.name === rr.name.toLowerCase());
+					if (s !== undefined)
+						this.addAddress(s, rr.fields.address, "child");
+				}
+		}
+		if (added.length === 0)
+			return;
+		await this.resolveMissing(z);
+		if (z.mode === "full")
+			await this.queryZone(z, "full");
+	}
+
+	/*
+	 * The child's own A and AAAA for in-bailiwick NS names, from two
+	 * of its addresses, to compare with the parent's glue.
+	 */
+	async glueChecks(z: Zone): Promise<void> {
+		if (z.viaResolver || z.parent === null)
+			return;
+		const names = z.servers.filter((s) =>
+		    isSubdomain(lowerName(parseName(s.name)), z.name));
+		if (names.length === 0)
+			return;
+		const at = this.addresses(z).filter(({ a }) => a.reach === "tcp")
+		    .slice(0, 2);
+		const types = [T.A, T.AAAA].filter((t) =>
+		    this.families.has(t === T.A ? 4 : 6));
+		await this.run(at.map(({ s, a }) => () => this.batch(z, s, a,
+		    names.flatMap((n) => types.map((t) => ({ role: "glue" as Role,
+		    qname: parseName(n.name), qtype: t }))))));
+	}
+
+	/* ---- Analysis ---- */
+
+	recsOf(z: Zone, role: Role, qtype?: number): Rec[] {
+		return this.recs.filter((r) => r.zone === z && r.role === role &&
+		    (qtype === undefined || r.qtype === qtype) &&
+		    r.msg !== undefined);
+	}
+
+	/* The referral responses from z's parent that led to z. */
+	referrals(z: Zone): Rec[] {
+		if (z.parent === null)
+			return [];
+		return this.walkRecs(z.parent).filter((r) => {
+			const c = this.classify(r, z.parent as Zone);
+			return c.kind === "referral" && sameName(c.cut, z.name);
+		});
+	}
+
+	reachability(): void {
+		/*
+		 * If no IPv6 address answered anywhere while IPv4 ones did, the
+		 * fault is most likely this vantage point's, not every zone's.
+		 */
+		const asked = this.zones.flatMap((z) => this.addresses(z))
+		    .map((x) => x.a).filter((a) => a.reach === "tcp" ||
+		    a.reach === "no-response");
+		const v6dark = asked.some((a) => a.family === 6) &&
+		    !asked.some((a) => a.family === 6 && a.reach === "tcp") &&
+		    asked.some((a) => a.family === 4 && a.reach === "tcp");
+		if (v6dark)
+			this.find("ipv6-unreachable-from-vantage", "notice", ".",
+			    "no IPv6 address answered during this audit while IPv4 " +
+			    "ones did, so IPv6 failures are not reported per server; " +
+			    "audit again with families [\"ipv4\"] to save queries");
+		for (const z of this.zones)
+			for (const s of z.servers)
+				for (const a of s.addresses) {
+					if (v6dark && a.family === 6)
+						continue;
+					const recs = this.recs.filter((r) => r.zone === z &&
+					    r.server === s.name && r.address === a.address &&
+					    r.transport === "tcp");
+					if (recs.length === 0)
+						continue;
+					if (a.reach === "unreachable-from-vantage")
+						this.find("unreachable-from-vantage", "notice", z,
+						    "Cloudflare addresses, which a Worker cannot " +
+						    "reach; not a fault in the zone", recs);
+					else if (recs.every((r) => r.error !== undefined))
+						this.find("no-response", "warning", z,
+						    "no answer over TCP", recs);
+					for (const r of recs)
+						if (r.msg?.header.tc)
+							this.find("tc-over-tcp", "warning", z,
+							    "TC set on a response over TCP", [r]);
+					for (const r of recs)
+						if (r.msg !== undefined && (r.msg.edns === null ||
+						    r.msg.rcode === 1))
+							this.find("edns-broken", "warning", z,
+							    r.msg.rcode === 1 ? "FORMERR in reply to " +
+							    "EDNS(0)" : "no OPT record in the response",
+							    [r], "RFC 6891");
+				}
+		for (const z of this.zones) {
+			const mine = this.addresses(z).filter(({ a }) =>
+			    !(v6dark && a.family === 6));
+			const tcpAddrs = mine.filter(({ a }) =>
+			    a.reach === "no-response");
+			const all = mine.filter(({ a }) =>
+			    a.reach !== "unreachable-from-vantage" &&
+			    a.reach !== "not-asked");
+			if (all.length > 0 && tcpAddrs.length === all.length)
+				this.find("no-response", "error", z, "no address of " +
+				    `${z.text} answered over TCP`);
+		}
+	}
+
+	/* Servers that answer for z but not authoritatively. */
+	lameness(): void {
+		for (const z of this.zones) {
+			for (const r of this.recs) {
+				if (r.zone !== z || r.msg === undefined ||
+				    r.transport !== "tcp")
+					continue;
+				if (r.role === "child") {
+					const m = r.msg;
+					if (m.rcode !== 0 && m.rcode !== 3)
+						this.find("lame", "error", z, `${rcodeName(m.rcode)}` +
+						    ` for the apex of ${z.text}`, [r]);
+					else if (!m.header.aa)
+						this.find("lame", "error", z, `not authoritative ` +
+						    `for ${z.text} (AA clear)`, [r]);
+				} else if (r.role === "parent" &&
+				    sameName(r.qname, this.qname)) {
+					const c = this.classify(r, z);
+					if (c.kind === "lame")
+						this.find("lame", "error", z, `not authoritative ` +
+						    `for ${z.text}: ${c.why}`, [r]);
+				}
+			}
+		}
+	}
+
+	delegation(z: Zone): void {
+		const refs = this.referrals(z);
+		const p = z.parent;
+		if (p === null)
+			return;
+		/* NS sets, glue and DS across the parent's servers. */
+		const groups = <K>(f: (r: Rec) => K) => {
+			const m = new Map<string, Rec[]>();
+			for (const r of refs) {
+				const k = JSON.stringify(f(r));
+				m.set(k, [...(m.get(k) ?? []), r]);
+			}
+			return m;
+		};
+		const nsOf = (r: Rec) => rdataSet((r.msg as Message).authority
+		    .filter((x) => x.type === T.NS && sameName(ownerOf(x), z.name)));
+		const glueOf = (r: Rec) => (r.msg as Message).additional
+		    .filter((x) => x.type === T.A || x.type === T.AAAA)
+		    .map((x) => `${x.name.toLowerCase()} ${x.rdata}`).sort();
+		const dsOf = (r: Rec) => {
+			const m = r.msg as Message;
+			const ds = rdataSet(m.authority.filter((x) => x.type === T.DS &&
+			    sameName(ownerOf(x), z.name)));
+			if (ds.length > 0)
+				return ds;
+			if (m.authority.some((x) => x.type === T.NSEC ||
+			    x.type === T.NSEC3))
+				return ["(denial)"];
+			return ["(nothing)"];
+		};
+		const disagree = (code: string, sev: Severity, what: string,
+		    g: Map<string, Rec[]>) => {
+			if (g.size < 2)
+				return;
+			const parts = [...g].map(([k, rs]) => `${rs.length} give ` +
+			    (JSON.parse(k) as string[]).join(", "));
+			this.find(code, sev, z, `servers of ${p.text} disagree on ` +
+			    `${what} for ${z.text}: ${parts.join("; ")}`,
+			    [...g.values()].flat());
+		};
+		disagree("parent-ns-disagree", "warning", "the NS set", groups(nsOf));
+		disagree("parent-glue-disagree", "warning", "glue", groups(glueOf));
+		disagree("parent-ds-disagree", "error", "the DS set", groups(dsOf));
+
+		/* In-bailiwick NS names need glue. */
+		for (const s of z.servers)
+			if (s.inParent && isSubdomain(lowerName(parseName(s.name)),
+			    z.name) && !s.addresses.some((a) => a.source === "glue"))
+				this.find("glue-missing", "error", z, `${s.name} is ` +
+				    `inside ${z.text} but the referral has no glue for it`,
+				    refs);
+
+		/* The child's view: apex NS, SOA serials and DNSKEY sets. */
+		const childNS = this.recsOf(z, "child", T.NS).filter((r) =>
+		    (r.msg as Message).header.aa || r.transport === "doh");
+		const cNS = new Map<string, Rec[]>();
+		for (const r of childNS) {
+			const k = JSON.stringify(rdataSet((r.msg as Message).answer
+			    .filter((x) => x.type === T.NS && sameName(ownerOf(x),
+			    z.name))));
+			cNS.set(k, [...(cNS.get(k) ?? []), r]);
+		}
+		if (cNS.size > 1) {
+			const parts = [...cNS].map(([k, rs]) => `${rs.length} give ` +
+			    (JSON.parse(k) as string[]).join(", "));
+			this.find("child-ns-disagree", "warning", z, `servers of ` +
+			    `${z.text} disagree on its apex NS set: ` +
+			    parts.join("; "), [...cNS.values()].flat());
+		}
+		const parentSet = new Set(z.servers.filter((s) => s.inParent)
+		    .map((s) => s.name));
+		const childSet = new Set(z.servers.filter((s) => s.inChild)
+		    .map((s) => s.name));
+		if (childNS.length > 0 && refs.length > 0) {
+			const onlyP = [...parentSet].filter((n) => !childSet.has(n));
+			const onlyC = [...childSet].filter((n) => !parentSet.has(n));
+			if (onlyP.length > 0 || onlyC.length > 0) {
+				const lame = onlyP.some((n) => {
+					const s = z.servers.find((x) => x.name === n) as Server;
+					const rs = this.recs.filter((r) => r.zone === z &&
+					    r.server === n && r.role === "child");
+					return s.addresses.length > 0 && rs.length > 0 &&
+					    rs.every((r) => r.msg === undefined ||
+					    !r.msg.header.aa);
+				});
+				this.find("parent-child-ns-differ", lame ? "error" :
+				    "warning", z, `the referral and the apex NS set ` +
+				    `differ` + (onlyP.length ? `; only the parent ` +
+				    `lists ${onlyP.join(", ")}` : "") + (onlyC.length ?
+				    `; only the child lists ${onlyC.join(", ")}` : "") +
+				    (lame ? "; a server only the parent lists is lame" :
+				    ""), [...refs, ...childNS], "RFC 1034 section 4.2.2");
+			}
+		}
+		this.glueVsChild(z);
+	}
+
+	glueVsChild(z: Zone): void {
+		for (const r of this.recsOf(z, "glue")) {
+			const m = r.msg as Message;
+			if (!m.header.aa)
+				continue;
+			const name = nameText(r.qname);
+			const s = z.servers.find((x) => x.name === name);
+			if (s === undefined)
+				continue;
+			const fam = r.qtype === T.A ? 4 : 6;
+			const glue = s.addresses.filter((a) => a.source === "glue" &&
+			    a.family === fam).map((a) => a.address).sort();
+			const child = m.answer.filter((x) => x.type === r.qtype &&
+			    typeof x.fields?.address === "string")
+			    .map((x) => String(x.fields?.address)).sort();
+			for (const rr of m.answer)
+				if (rr.type === T.CNAME)
+					this.find("ns-is-alias", "warning", z,
+					    `${name} is an alias`, [r], "RFC 2181 section 10.3");
+			if (glue.length === 0 && !s.inParent)
+				continue;
+			if (JSON.stringify(glue) !== JSON.stringify(child))
+				this.find("glue-child-differ", "warning", z, `glue for ` +
+				    `${name} ${typeName(r.qtype)} is ` +
+				    `${glue.join(", ") || "absent"} but ${z.text} ` +
+				    `serves ${child.join(", ") || "nothing"}`, [r]);
+		}
+	}
+
+	apexConsistency(z: Zone): void {
+		const soa = this.recsOf(z, "child", T.SOA).filter((r) =>
+		    (r.msg as Message).header.aa || r.transport === "doh");
+		const serials = new Map<number, Rec[]>();
+		const others = new Map<string, Rec[]>();
+		for (const r of soa) {
+			const rr = (r.msg as Message).answer.find((x) =>
+			    x.type === T.SOA && sameName(ownerOf(x), z.name));
+			if (rr?.fields === undefined)
+				continue;
+			const f = rr.fields;
+			const serial = Number(f.serial);
+			serials.set(serial, [...(serials.get(serial) ?? []), r]);
+			const o = `${f.mname} ${f.rname} ${f.refresh} ${f.retry} ` +
+			    `${f.expire} ${f.minimum}`;
+			others.set(o, [...(others.get(o) ?? []), r]);
+		}
+		if (serials.size > 1) {
+			const list = [...serials].sort((a, b) =>
+			    serialCompare(a[0], b[0]));
+			this.find("serial-skew", "warning", z, `servers give ` +
+			    `different SOA serials, oldest first: ` + list.map(([s,
+			    rs]) => `${s} from ${[...new Set(rs.map((r) =>
+			    r.server))].join(", ")}`).join("; "),
+			    list.flatMap((x) => x[1]), "RFC 1982");
+		} else if (others.size > 1)
+			this.find("soa-differ", "notice", z, "servers give the " +
+			    "same serial with different SOA fields",
+			    [...others.values()].flat());
+
+		const keys = new Map<string, Rec[]>();
+		for (const r of this.recsOf(z, "child", T.DNSKEY)) {
+			const m = r.msg as Message;
+			if (!m.header.aa && r.transport !== "doh")
+				continue;
+			const k = JSON.stringify(rdataSet(m.answer.filter((x) =>
+			    x.type === T.DNSKEY)));
+			keys.set(k, [...(keys.get(k) ?? []), r]);
+		}
+		if (keys.size > 1)
+			this.find("dnskey-disagree", "error", z, `servers give ` +
+			    `${keys.size} different DNSKEY RRsets`,
+			    [...keys.values()].flat());
+
+		for (const t of [T.CDS, T.CDNSKEY]) {
+			const g = new Map<string, Rec[]>();
+			for (const r of this.recsOf(z, "child", t)) {
+				const m = r.msg as Message;
+				if (!m.header.aa && r.transport !== "doh")
+					continue;
+				const k = JSON.stringify(rdataSet(m.answer.filter((x) =>
+				    x.type === t)));
+				g.set(k, [...(g.get(k) ?? []), r]);
+			}
+			if (g.size > 1)
+				this.find("cds-disagree", "warning", z, `servers give ` +
+				    `different ${typeName(t)} RRsets`,
+				    [...g.values()].flat(), "RFC 7344 section 4.1");
+		}
+
+		/* RFC 2182: more than one server, and not all in one network. */
+		const names = z.servers.filter((s) => s.inParent || s.inChild);
+		const addrs = names.flatMap((s) => s.addresses);
+		const net = (a: Addr) => {
+			const b = addrBytes(a.address);
+			return a.family === 4 ? `4/${b[0]}.${b[1]}.${b[2]}` :
+			    `6/${hex(b.subarray(0, 6))}`;
+		};
+		if (names.length > 0 && names.length < 2)
+			this.find("few-servers", "warning", z, `only one NS name, ` +
+			    `${names[0].name}`, [], "RFC 2182 section 5");
+		else if (addrs.length > 1 && new Set(addrs.map(net)).size === 1)
+			this.find("few-servers", "warning", z, `every address is in ` +
+			    `one IPv4 /24 or IPv6 /48`, [], "RFC 2182 section 3.1");
+	}
+
+	leaf(): void {
+		const z = this.final;
+		if (z === null)
+			return;
+		const recs = this.walkRecs(z).filter((r) =>
+		    this.classify(r, z).kind === "answer");
+		const g = new Map<string, Rec[]>();
+		const ttls = new Map<string, Rec[]>();
+		for (const r of recs) {
+			const m = r.msg as Message;
+			const body = JSON.stringify([rcodeName(m.rcode),
+			    rdataSet(m.answer.filter((x) => x.type !== T.RRSIG))
+			    .map((x) => x)]);
+			g.set(body, [...(g.get(body) ?? []), r]);
+			const t = JSON.stringify(m.answer.filter((x) =>
+			    x.type !== T.RRSIG).map((x) => x.ttl).sort());
+			ttls.set(body + t, [...(ttls.get(body + t) ?? []), r]);
+			for (const rr of m.answer)
+				if ((rr.type === T.CNAME || rr.type === T.DNAME) &&
+				    this.qtype !== rr.type)
+					this.find("cname-not-followed", "notice", z,
+					    `${rr.name} is ${typeName(rr.type)} ${rr.rdata}; ` +
+					    `audit that name to follow it`, [r]);
+		}
+		if (g.size > 1)
+			this.find("answer-disagree", "error", z, `servers give ` +
+			    `${g.size} different answers to ${nameText(this.qname)} ` +
+			    `${typeName(this.qtype)}`, [...g.values()].flat());
+		else if (ttls.size > 1)
+			this.find("ttl-disagree", "notice", z, "servers give the " +
+			    "same answer with different TTLs",
+			    [...ttls.values()].flat());
+	}
+
+	rootHints(): void {
+		const root = this.zones[0];
+		const hints = new Set(this.hints.map((h) => h.name));
+		for (const r of this.recsOf(root, "child", T.NS)) {
+			const ns = new Set((r.msg as Message).answer.filter((x) =>
+			    x.type === T.NS).map((x) => String(x.fields?.target)
+			    .toLowerCase()));
+			if (ns.size > 0 && (ns.size !== hints.size ||
+			    [...ns].some((n) => !hints.has(n))))
+				this.find("root-hints-stale", "notice", ".",
+				    `the root NS set differs from the hints of root ` +
+				    `zone version ${ROOT_HINTS_VERSION}`, [r]);
+			for (const rr of (r.msg as Message).additional) {
+				const h = this.hints.find((x) =>
+				    x.name === rr.name.toLowerCase());
+				if (h && typeof rr.fields?.address === "string" &&
+				    !h.addresses.includes(rr.fields.address))
+					this.find("root-hints-stale", "notice", ".",
+					    `${rr.name} has address ${rr.fields.address}, ` +
+					    `not in the hints`, [r]);
+			}
+		}
+	}
+
+	/* ---- DNSSEC ---- */
+
+	/*
+	 * Check the signatures over every RRset in a response that zone z
+	 * signs, with z's validated keys. Records the RRsets that held and
+	 * the NSEC and NSEC3 records that can be used as proof.
+	 */
+	async checkSigs(r: Rec, z: Zone, now: number): Promise<void> {
+		const m = r.msg;
+		if (m === undefined)
+			return;
+		r.valid = new Set();
+		r.nsec = [];
+		r.nsec3 = [];
+		const deeper = this.zones.filter((x) => x.parent === z);
+		const sets = rrsets([...m.answer, ...m.authority]);
+		for (const s of sets) {
+			if (!isSubdomain(s.owner, z.name))
+				continue;
+			const cut = deeper.find((d) => isSubdomain(s.owner, d.name));
+			if (cut !== undefined) {
+				/* At a cut only DS, NSEC and NSEC3 belong to z. */
+				if (!sameName(s.owner, cut.name) || ![T.DS, T.NSEC]
+				    .includes(s.type))
+					continue;
+			}
+			if (s.type === T.NS && !sameName(s.owner, z.name))
+				continue;	/* a delegation, never signed */
+			const mine = s.sigs.filter((x) => sameName(x.sig.signer,
+			    z.name));
+			if (mine.length === 0) {
+				if (s.sigs.length === 0 && r.transport === "tcp")
+					this.find("do-ignored", "error", z, `no RRSIG over ` +
+					    `${nameText(s.owner)} ${typeName(s.type)} from a ` +
+					    `server of a signed zone`, [r]);
+				continue;
+			}
+			let good: RRSIG | null = null;
+			let bad = 0, expired = 0, early = 0, unsupported = 0;
+			const algs = new Set<number>();
+			for (const { sig } of mine) {
+				const w = sigWindow(sig, now);
+				if (w === null) {
+					early++;
+					continue;
+				}
+				if (w < 0) {
+					expired++;
+					continue;
+				}
+				const keys = z.keys.filter((k) => k.tag === sig.keyTag &&
+				    k.algorithm === sig.algorithm);
+				if (keys.length === 0) {
+					if (!algorithmKnown(sig.algorithm))
+						unsupported++;
+					else
+						bad++;
+					continue;
+				}
+				const data = signedData(sig, s.owner, s.type, 1,
+				    s.rrs.map((x) => x.wire as Uint8Array));
+				let v: string = "invalid";
+				for (const k of keys) {
+					v = await verifySig(this.cache, k, sig, data);
+					if (v !== "invalid")
+						break;
+				}
+				if (v === "valid") {
+					algs.add(sig.algorithm);
+					if (good === null || sigWindow(sig, now) as number >
+					    (sigWindow(good, now) as number))
+						good = sig;
+				} else if (v === "unsupported")
+					unsupported++;
+				else
+					bad++;
+			}
+			const what = `${nameText(s.owner)} ${typeName(s.type)}`;
+			if (good === null) {
+				if (expired > 0)
+					this.find("sig-expired", "error", z, `every RRSIG ` +
+					    `over ${what} has expired`, [r]);
+				else if (early > 0)
+					this.find("sig-not-yet-valid", "error", z, `the ` +
+					    `RRSIGs over ${what} are not yet valid`, [r]);
+				else if (unsupported > 0 && bad === 0)
+					this.find("unsupported-by-tool", "notice", z, `the ` +
+					    `RRSIGs over ${what} use an algorithm this tool ` +
+					    `cannot check`, [r]);
+				else
+					this.find("sig-invalid", "error", z, `no RRSIG over ` +
+					    `${what} verifies`, [r]);
+				continue;
+			}
+			r.valid.add(key(s.owner, s.type));
+			if (bad > 0)
+				this.find("sig-invalid", "warning", z, `an RRSIG over ` +
+				    `${what} fails to verify, though another holds`, [r]);
+			const left = sigWindow(good, now) as number;
+			if (left < Math.max(this.limits.expiringSeconds,
+			    good.originalTtl))
+				this.find("sig-expiring", "warning", z, `the RRSIGs ` +
+				    `over ${what} expire within ` +
+				    `${Math.ceil(left / 3600)} hours`, [r]);
+			if (r.transport === "tcp" && s.rrs.some((x) =>
+			    x.ttl > (good as RRSIG).originalTtl))
+				this.find("ttl-exceeds-original", "warning", z, `${what} ` +
+				    `has a TTL above the RRSIG's original TTL`, [r],
+				    "RFC 4035 section 5.3.3");
+			const missing = [...z.algorithms].filter((a) => !algs.has(a) &&
+			    !mine.some((x) => x.sig.algorithm === a));
+			if (missing.length > 0)
+				this.find("algorithm-incomplete", "warning", z, `${what} ` +
+				    `is not signed with algorithm ${missing.join(", ")} ` +
+				    `from the DNSKEY RRset`, [r],
+				    "RFC 4035 section 2.2; RFC 6840 section 5.11");
+			if (s.type === T.NSEC)
+				for (const x of s.rrs) {
+					const n = parseNSEC(s.owner, x.wire as Uint8Array);
+					if (n !== null)
+						r.nsec.push(n);
+				}
+			if (s.type === T.NSEC3)
+				for (const x of s.rrs) {
+					const n = parseNSEC3(s.owner, x.wire as Uint8Array);
+					if (n !== null)
+						r.nsec3.push(n);
+				}
+		}
+	}
+
+	async validate(): Promise<void> {
+		const now = this.t.now();
+		for (const z of this.zones) {
+			await this.validateZone(z, now);
+			for (const r of this.recs)
+				if (r.zone === z && r.msg !== undefined &&
+				    z.state === "secure")
+					await this.checkSigs(r, z, now);
+		}
+		this.leafState();
+	}
+
+	/* The DS RRset for z from its parent, with the RRSIGs checked. */
+	async trustedDS(z: Zone, now: number): Promise<{ ds: DS[]; seen: boolean;
+	    denied: Denial | null; recs: Rec[] }> {
+		const p = z.parent as Zone;
+		const recs = [...this.referrals(z), ...this.recs.filter((r) =>
+		    r.zone === p && r.role === "parent" && r.qtype === T.DS &&
+		    sameName(r.qname, z.name) && r.msg !== undefined)];
+		const ds: DS[] = [];
+		let seen = false, denied: Denial | null = null;
+		for (const r of recs) {
+			await this.checkSigs(r, p, now);
+			const m = r.msg as Message;
+			const rrs = [...m.answer, ...m.authority].filter((x) =>
+			    x.type === T.DS && sameName(ownerOf(x), z.name));
+			if (rrs.length > 0)
+				seen = true;
+			for (const x of rrs) {
+				const d = parseDS(x.wire as Uint8Array);
+				if (d === null)
+					continue;
+				if (!z.dsSeen.some((y) => sameDS(y, d)))
+					z.dsSeen.push(d);
+				if (r.valid?.has(key(z.name, T.DS)) &&
+				    !ds.some((y) => sameDS(y, d)))
+					ds.push(d);
+			}
+			if (rrs.length === 0 && denied?.ok !== true) {
+				const d = (r.nsec ?? []).length > 0 ?
+				    proveNSEC(r.nsec ?? [], p.name, z.name, T.DS, "nods") :
+				    (r.nsec3 ?? []).length > 0 ? await proveNSEC3(r.nsec3 ??
+				    [], p.name, z.name, T.DS, "nods") : null;
+				if (d !== null)
+					denied = d;
+			}
+		}
+		return { ds, seen, denied, recs };
+	}
+
+	async validateZone(z: Zone, now: number): Promise<void> {
+		let ds: DS[];
+		if (z.parent === null)
+			ds = this.anchors.map((a) => ({ keyTag: a.keyTag,
+			    algorithm: a.algorithm, digestType: a.digestType,
+			    digest: Uint8Array.from(a.digest.match(/../g) as string[],
+			    (h) => parseInt(h, 16)) }));
+		else {
+			const ps = z.parent.state as State;
+			if (ps !== "secure") {
+				z.state = ps;
+				this.collectKeys(z);
+				return;
+			}
+			const t = await this.trustedDS(z, now);
+			if (t.ds.length === 0) {
+				this.collectKeys(z);
+				if (t.seen) {
+					z.state = "bogus";
+					this.find("sig-invalid", "error", z, `the DS RRset ` +
+					    `for ${z.text} does not validate`, t.recs);
+				} else if (t.denied?.ok)
+					z.state = "insecure";
+				else if (t.recs.length === 0)
+					z.state = "indeterminate";
+				else {
+					z.state = "bogus";
+					this.find("denial-invalid", "error", z, `no DS for ` +
+					    `${z.text}, and no valid proof that there is ` +
+					    `none: ${t.denied?.ok === false ? t.denied.why :
+					    "no NSEC or NSEC3 records"}`, t.recs);
+				}
+				return;
+			}
+			ds = t.ds;
+		}
+		/* RFC 4035 section 5.2, with the registry deciding support. */
+		const usable = ds.filter((d) =>
+		    DIGESTS[d.digestType]?.use[1] !== "MUST NOT" &&
+		    ALGORITHMS[d.algorithm]?.use[1] !== "MUST NOT");
+		if (usable.length === 0) {
+			z.state = "insecure";
+			this.find("digest-treated-insecure", "error", z, `every DS ` +
+			    `for ${z.text} uses a digest type or algorithm the ` +
+			    `registry says MUST NOT be used for validation, so ` +
+			    `validators treat the zone as unsigned`, [],
+			    "RFC 4035 section 5.2; RFC 9904");
+			this.collectKeys(z);
+			return;
+		}
+		const checkable = usable.filter((d) =>
+		    digestSupported(d.digestType) && algorithmKnown(d.algorithm));
+		const owner = z.name;
+		const results: { r: Rec; ok: boolean; why: string }[] = [];
+		let unsupported = checkable.length === 0;
+		for (const r of this.recsOf(z, "child", T.DNSKEY)) {
+			const m = r.msg as Message;
+			const set = rrsets(m.answer).find((s) => s.type === T.DNSKEY &&
+			    sameName(s.owner, owner));
+			if (set === undefined)
+				continue;
+			const keys = set.rrs.map((x) => parseDNSKEY(x.wire as
+			    Uint8Array)).filter((k): k is DNSKEY => k !== null);
+			const seps: DNSKEY[] = [];
+			for (const k of keys)
+				for (const d of checkable)
+					if (await dsMatches(owner, d, k) && !seps.includes(k))
+						seps.push(k);
+			let ok = false, why = "no DNSKEY matches a DS";
+			for (const k of seps) {
+				if (k.protocol !== 3 || (k.flags & 0x0100) === 0) {
+					why = `key ${k.tag} is not a zone key`;
+					continue;
+				}
+				if (k.flags & 0x0080) {
+					this.find("key-revoked", "warning", z, `key ${k.tag} ` +
+					    `matches a DS but has REVOKE set`, [r],
+					    "RFC 5011 section 2.1");
+					continue;
+				}
+				for (const { sig } of set.sigs) {
+					if (sig.keyTag !== k.tag || sig.algorithm !==
+					    k.algorithm || !sameName(sig.signer, owner))
+						continue;
+					const w = sigWindow(sig, now);
+					if (w === null || w < 0) {
+						why = `the RRSIG by key ${k.tag} is outside ` +
+						    `its validity period`;
+						continue;
+					}
+					const v = await verifySig(this.cache, k, sig,
+					    signedData(sig, owner, T.DNSKEY, 1,
+					    set.rrs.map((x) => x.wire as Uint8Array)));
+					if (v === "valid")
+						ok = true;
+					else if (v === "unsupported")
+						unsupported = true;
+					else
+						why = `the RRSIG by key ${k.tag} fails to verify`;
+				}
+				if (!ok && why === "no DNSKEY matches a DS")
+					why = `no valid RRSIG by key ${k.tag}`;
+			}
+			results.push({ r, ok, why });
+			if (ok)
+				for (const k of keys)
+					if ((k.flags & 0x0100) && k.protocol === 3 &&
+					    !z.keys.some((y) => y.tag === k.tag &&
+					    y.algorithm === k.algorithm &&
+					    sameBytes(y.rdata, k.rdata)))
+						z.keys.push(k);
+		}
+		this.collectKeys(z);
+		const all = this.allKeys(z);
+		for (const d of checkable) {
+			let found = false;
+			for (const k of all)
+				if (await dsMatches(owner, d, k))
+					found = true;
+			if (!found)
+				this.find("ds-no-key", results.some((x) => x.ok) ?
+				    "notice" : "error", z, `DS ${d.keyTag} ${d.algorithm} ` +
+				    `${d.digestType} matches no DNSKEY at ${z.text}`,
+				    results.map((x) => x.r));
+		}
+		for (const x of results)
+			if (!x.ok)
+				this.find("dnskey-unsigned", "error", z, `the DNSKEY ` +
+				    `RRset does not validate from the DS: ${x.why}`, [x.r]);
+		if (results.some((x) => x.ok))
+			z.state = "secure";
+		else if (unsupported) {
+			z.state = "indeterminate";
+			this.find("unsupported-by-tool", "notice", z, `${z.text} ` +
+			    `uses an algorithm or digest this tool cannot check`);
+		} else if (results.length === 0)
+			z.state = "indeterminate";
+		else
+			z.state = "bogus";
+	}
+
+	allKeys(z: Zone): DNSKEY[] {
+		const out: DNSKEY[] = [];
+		for (const r of this.recsOf(z, "child", T.DNSKEY))
+			for (const x of (r.msg as Message).answer)
+				if (x.type === T.DNSKEY && sameName(ownerOf(x), z.name)) {
+					const k = parseDNSKEY(x.wire as Uint8Array);
+					if (k !== null && !out.some((y) => sameBytes(y.rdata,
+					    k.rdata)))
+						out.push(k);
+				}
+		return out;
+	}
+
+	collectKeys(z: Zone): void {
+		for (const k of this.allKeys(z))
+			z.algorithms.add(k.algorithm);
+	}
+
+	leafState(): void {
+		const z = this.final;
+		if (z === null)
+			return;
+		for (const r of this.walkRecs(z)) {
+			if (this.classify(r, z).kind !== "answer")
+				continue;
+			r.state = z.state;
+		}
+	}
+
+	async leafProofs(): Promise<void> {
+		const z = this.final;
+		if (z === null || z.state !== "secure")
+			return;
+		for (const r of this.walkRecs(z)) {
+			if (this.classify(r, z).kind !== "answer" ||
+			    r.msg === undefined)
+				continue;
+			const m = r.msg;
+			const sets = rrsets(m.answer);
+			const at = sets.filter((s) => sameName(s.owner, this.qname));
+			let d: Denial | null = null;
+			if (at.length > 0) {
+				const ok = at.every((s) => r.valid?.has(key(s.owner,
+				    s.type)) || !isSubdomain(s.owner, z.name));
+				r.state = ok ? "secure" : "bogus";
+				for (const s of at)
+					for (const { sig } of s.sigs)
+						if (sig.labels < s.owner.length &&
+						    sameName(sig.signer, z.name)) {
+							d = await proveWildcard(r.nsec ?? [], r.nsec3 ??
+							    [], this.qname, sig.labels);
+							break;
+						}
+			} else {
+				const kind = m.rcode === 3 ? "nxdomain" : "nodata";
+				d = (r.nsec ?? []).length > 0 ? proveNSEC(r.nsec ?? [],
+				    z.name, this.qname, this.qtype, kind) :
+				    await proveNSEC3(r.nsec3 ?? [], z.name, this.qname,
+				    this.qtype, kind);
+				r.state = d.ok ? "secure" : "bogus";
+			}
+			if (d !== null && !d.ok) {
+				r.state = "bogus";
+				this.find("denial-invalid", "error", z, `the denial ` +
+				    `proof does not hold: ${d.why}`, [r]);
+			}
+		}
+	}
+
+	/* ---- The registry ---- */
+
+	policy(): void {
+		for (const z of this.zones) {
+			const algs = z.algorithms;
+			for (const a of algs) {
+				const p = ALGORITHMS[a];
+				if (p === undefined)
+					this.find("algorithm-unassigned", "warning", z,
+					    `DNSKEY algorithm ${a} is not in the registry`, [],
+					    "RFC 9904");
+				else if (p.use[0] === "MUST NOT")
+					this.find("algorithm-must-not-sign", "warning", z,
+					    `signed with ${p.name} (${a}); the registry says ` +
+					    `Use for DNSSEC Signing: MUST NOT`, [], "RFC 9904");
+				else if (p.use[0] === "NOT RECOMMENDED")
+					this.find("algorithm-not-recommended", "warning", z,
+					    `signed with ${p.name} (${a}); the registry says ` +
+					    `Use for DNSSEC Signing: NOT RECOMMENDED`, [],
+					    "RFC 9904");
+			}
+			const list = [...algs];
+			if (list.length > 0 && z.dsSeen.length > 0 &&
+			    list.every((a) => ALGORITHMS[a]?.use[1] === "MUST NOT"))
+				this.find("algorithm-treated-insecure", "error", z,
+				    `every algorithm in the DNSKEY RRset is Use for ` +
+				    `DNSSEC Validation: MUST NOT, so validators treat ` +
+				    `the zone as unsigned`, [], "RFC 9904");
+			else if (list.length > 0 && list.every((a) =>
+			    ALGORITHMS[a]?.use[1] === "MAY"))
+				this.find("algorithm-validation-optional", "warning", z,
+				    `every algorithm in the DNSKEY RRset is Use for ` +
+				    `DNSSEC Validation: MAY, so many validators may ` +
+				    `treat the zone as unsigned`, [], "RFC 9904");
+			for (const d of z.dsSeen) {
+				const p = DIGESTS[d.digestType];
+				if (p === undefined)
+					this.find("digest-unassigned", "warning", z, `DS ` +
+					    `digest type ${d.digestType} is not in the ` +
+					    `registry`, [], "RFC 9904");
+				else if (p.use[0] === "MUST NOT")
+					this.find("digest-must-not-delegate", "warning", z,
+					    `DS ${d.keyTag} uses ${p.name} (${d.digestType}); ` +
+					    `the registry says Use for DNSSEC Delegation: ` +
+					    `MUST NOT`, [], "RFC 9904");
+				if (ALGORITHMS[d.algorithm] === undefined)
+					this.find("algorithm-unassigned", "warning", z, `DS ` +
+					    `${d.keyTag} names algorithm ${d.algorithm}, which ` +
+					    `is not in the registry`, [], "RFC 9904");
+			}
+			const facts = new Set<string>();
+			for (const k of this.allKeys(z))
+				if ([5, 7, 8, 10].includes(k.algorithm)) {
+					const b = rsaBits(k.key);
+					if (b !== null)
+						facts.add(`key ${k.tag}: ${b} bits`);
+				}
+			if (facts.size > 0)
+				this.find("rsa-key-size", "notice", z, `RSA modulus ` +
+				    `lengths: ${[...facts].join(", ")}`);
+		}
+		/* RFC 9276: NSEC3 iterations 0 and no salt. */
+		for (const r of this.recs)
+			for (const n of r.nsec3 ?? [])
+				if (n.iterations > 0 || n.salt.length > 0)
+					this.find("nsec3-parameters", "warning", r.zone,
+					    `NSEC3 with ${n.iterations} iterations and ` +
+					    `${n.salt.length ? "a salt" : "no salt"}`, [r],
+					    "RFC 9276 section 3.1");
+		for (const r of this.recs)
+			for (const n of r.nsec3 ?? [])
+				if (n.flags & 1)
+					this.find("nsec3-opt-out", "notice", r.zone,
+					    "NSEC3 opt-out is in use", [r], "RFC 5155");
+	}
+
+	/* ---- Output ---- */
+
+	result(colo: string | undefined): AuditResult {
+		const zstate = (z: Zone) => z.state ?? "indeterminate";
+		const leafStates = this.final ? this.walkRecs(this.final)
+		    .map((r) => r.state).filter((s): s is State => s !== undefined) :
+		    [];
+		const validation = leafStates.length ? worst(leafStates) :
+		    this.final ? zstate(this.final) : "indeterminate";
+		const skipped = [...this.budget.skipped].map(([why, n]) =>
+		    `${n} queries skipped (${why})`);
+		if (skipped.length > 0 || this.stopped !== null)
+			this.find("budget-exhausted", "notice", ".", [
+			    ...(this.stopped ? [this.stopped] : []), ...skipped]
+			    .join("; "));
+		const findings = [...this.findings.values()].sort((a, b) =>
+		    SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity] ||
+		    this.zoneIndex(a.zone) - this.zoneIndex(b.zone));
+		const count = (s: Severity) => findings.filter((f) =>
+		    f.severity === s).length;
+		return {
+			query: { name: nameText(this.qname), type: typeName(this.qtype) },
+			vantage: {
+				...(colo ? { colo } : {}),
+				started: new Date(this.started).toISOString(),
+				duration_ms: this.t.now() - this.started,
+			},
+			budget: { queries: this.budget.used, max_queries:
+			    this.budget.max, exhausted: skipped.length > 0 },
+			policy: { dns_sec_alg_numbers: ALGORITHMS_UPDATED,
+			    ds_rr_types: DIGESTS_UPDATED,
+			    root_hints: ROOT_HINTS_VERSION,
+			    trust_anchors: this.anchors.map((a) => a.keyTag) },
+			summary: { validation, errors: count("error"),
+			    warnings: count("warning"), notices: count("notice") },
+			findings,
+			zones: this.zones.map((z) => ({
+				zone: z.text,
+				parent: z.parent?.text ?? null,
+				mode: z.mode,
+				validation: zstate(z),
+				...(z.viaResolver ? { via_resolver: true } : {}),
+				...(z.hidden ? { hidden_cut: true } : {}),
+				servers: z.servers.map((s) => ({
+					name: s.name, in_parent: s.inParent,
+					in_child: s.inChild,
+					addresses: s.addresses.map((a) => ({
+						address: a.address, source: a.source,
+						reach: a.reach,
+					})),
+				})),
+				ds: z.dsSeen.map((d) => ({ key_tag: d.keyTag,
+				    algorithm: d.algorithm, digest_type: d.digestType })),
+				dnskey: this.allKeys(z).map((k) => ({ key_tag: k.tag,
+				    algorithm: k.algorithm, flags: k.flags })),
+			})),
+			queries: this.recs.map((r) => ({
+				id: r.id, zone: r.zone.text, role: r.role, server: r.server,
+				address: r.address, transport: r.transport,
+				qname: nameText(r.qname), qtype: typeName(r.qtype),
+				...(r.msg ? { rcode: rcodeName(r.msg.rcode),
+				    flags: flagList(r.msg) } : {}),
+				...(r.msg && nsidText(r.msg) !== undefined ?
+				    { nsid: nsidText(r.msg) } : {}),
+				...(r.rttMs !== undefined ? { rtt_ms: r.rttMs } : {}),
+				...(r.response ? { response: r.response } : {}),
+				...(r.error ? { error: r.error } : {}),
+				...(r.skipped ? { skipped: r.skipped } : {}),
+			})),
+			responses: Object.fromEntries(this.responseList),
+		};
+	}
+
+	zoneIndex(text: string): number {
+		const i = this.zones.findIndex((z) => z.text === text);
+		return i < 0 ? -1 : i;
+	}
+}
+
+function sameDS(a: DS, b: DS): boolean {
+	return a.keyTag === b.keyTag && a.algorithm === b.algorithm &&
+	    a.digestType === b.digestType && sameBytes(a.digest, b.digest);
+}
+
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+	return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+export interface AuditResult {
+	query: { name: string; type: string };
+	vantage: { colo?: string; started: string; duration_ms: number };
+	budget: { queries: number; max_queries: number; exhausted: boolean };
+	policy: { [k: string]: unknown };
+	summary: { validation: State; errors: number; warnings: number;
+	    notices: number };
+	findings: Finding[];
+	zones: unknown[];
+	queries: { [k: string]: unknown }[];
+	responses: { [k: string]: unknown };
+}
+
+function int(v: unknown, name: string, dflt: number, max: number): number {
+	if (v === undefined || v === null)
+		return dflt;
+	if (typeof v !== "number" || !Number.isInteger(v) || v < 1)
+		throw new DnsInputError(`${name} must be a positive integer`);
+	if (v > max)
+		throw new DnsInputError(`${name} may be at most ${max}`);
+	return v;
+}
+
+export async function runAudit(t: Transport, args: AuditArgs,
+    opts: AuditOptions = {}): Promise<AuditResult> {
+	const limits = { ...LIMITS, ...opts.limits };
+	if (typeof args.name !== "string")
+		throw new DnsInputError("name is required");
+	const qname = parseName(args.name);
+	const typeArg = args.type ?? "A";
+	if (typeof typeArg !== "string")
+		throw new DnsInputError("type must be a string");
+	const qtype = typeNumber(typeArg);
+	if (qtype === undefined)
+		throw new DnsInputError(`unknown type ${typeArg}`);
+	if ([251, 252, 255, 41].includes(qtype))
+		throw new DnsInputError(`${typeArg} cannot be audited`);
+	if (args.thorough !== undefined && typeof args.thorough !== "boolean")
+		throw new DnsInputError("thorough must be true or false");
+	let families = new Set<4 | 6>([4, 6]);
+	if (args.families !== undefined) {
+		if (!Array.isArray(args.families) || args.families.length === 0 ||
+		    args.families.some((f) => f !== "ipv4" && f !== "ipv6"))
+			throw new DnsInputError(
+			    "families must be a list of ipv4 and ipv6");
+		families = new Set(args.families.map((f) => f === "ipv4" ? 4 : 6));
+	}
+	const maxQueries = int(args.max_queries, "max_queries", limits.queries,
+	    limits.queriesMax);
+	const timeMs = int(args.time_limit_ms, "time_limit_ms", limits.timeMs,
+	    limits.timeMaxMs);
+	const a = new Audit(t, qname, qtype, args.thorough === true, families,
+	    limits, maxQueries, timeMs);
+	if (opts.hints)
+		a.hints = opts.hints;
+	if (opts.anchors)
+		a.anchors = opts.anchors;
+	await a.walk();
+	a.reachability();
+	a.lameness();
+	a.rootHints();
+	for (const z of a.zones) {
+		a.delegation(z);
+		a.apexConsistency(z);
+	}
+	a.leaf();
+	await a.validate();
+	await a.leafProofs();
+	a.policy();
+	return a.result(opts.colo);
+}
+
+/* The result as text: summary, findings, zones, queries, responses. */
+export function auditText(r: AuditResult): string {
+	const out: string[] = [];
+	const p = r.policy;
+	out.push(`; korimako dns_audit ${r.query.name} ${r.query.type}`);
+	out.push(`; ${r.vantage.colo ? `from ${r.vantage.colo}, ` : ""}` +
+	    `${r.vantage.started}, ${r.vantage.duration_ms} ms, ` +
+	    `${r.budget.queries} of ${r.budget.max_queries} queries`);
+	out.push(`; registry snapshot: algorithms ${p.dns_sec_alg_numbers}, ` +
+	    `digests ${p.ds_rr_types}; root hints ${p.root_hints}; ` +
+	    `trust anchors ${(p.trust_anchors as number[]).join(" ")}`);
+	const s = r.summary;
+	out.push(`;; SUMMARY: ${s.validation}; ${s.errors} errors, ` +
+	    `${s.warnings} warnings, ${s.notices} notices`, "");
+	out.push(";; FINDINGS");
+	if (r.findings.length === 0)
+		out.push("; none");
+	for (const f of r.findings) {
+		out.push(`${f.severity.padEnd(8)}${f.code} ${f.zone}: ${f.message}` +
+		    (f.reference ? ` (${f.reference})` : ""));
+		if (f.servers.length > 0)
+			out.push(`        servers: ${f.servers.map((x) =>
+			    `${x.name} ${x.address}`).join(", ")}`);
+		if (f.evidence.length > 0)
+			out.push(`        evidence: ${f.evidence.join(" ")}`);
+	}
+	out.push("", ";; ZONES");
+	for (const z of r.zones as {
+		zone: string; parent: string | null; mode: string;
+		validation: string; via_resolver?: boolean; hidden_cut?: boolean;
+		servers: { name: string; in_parent: boolean; in_child: boolean;
+		    addresses: { address: string; source: string;
+		    reach: string }[] }[];
+		ds: { key_tag: number; algorithm: number; digest_type: number }[];
+		dnskey: { key_tag: number; algorithm: number; flags: number }[];
+	}[]) {
+		out.push(`${z.zone} (${z.parent ? `parent ${z.parent}, ` : ""}` +
+		    `${z.mode}, ${z.validation}` +
+		    `${z.via_resolver ? ", via resolver" : ""}` +
+		    `${z.hidden_cut ? ", hidden cut" : ""})`);
+		for (const sv of z.servers) {
+			const side = [sv.in_parent ? "parent" : "",
+			    sv.in_child ? "child" : ""].filter((x) => x).join("+") ||
+			    "-";
+			out.push(`  ${sv.name} [${side}] ` + (sv.addresses.map((a) =>
+			    `${a.address} (${a.source}, ${a.reach})`).join(", ") ||
+			    "no address"));
+		}
+		if (z.ds.length > 0)
+			out.push(`  DS: ${z.ds.map((d) => `${d.key_tag} ` +
+			    `${d.algorithm} ${d.digest_type}`).join(", ")}`);
+		if (z.dnskey.length > 0)
+			out.push(`  DNSKEY: ${z.dnskey.map((k) => `${k.key_tag} ` +
+			    `${k.algorithm} ${k.flags}`).join(", ")}`);
+	}
+	out.push("", ";; QUERIES: id zone role server address qname qtype " +
+	    "rcode flags nsid ms response");
+	for (const q of r.queries)
+		out.push([q.id, q.zone, q.role, q.server, q.address, q.qname,
+		    q.qtype, q.rcode ?? "-", (q.flags as string[] | undefined)
+		    ?.join(",") || "-", q.nsid ?? "-", q.rtt_ms ?? "-",
+		    q.response ?? (q.error ? `error: ${q.error}` : q.skipped ?
+		    `skipped: ${q.skipped}` : "-")].join(" "));
+	out.push("", ";; RESPONSES");
+	for (const [id, v] of Object.entries(r.responses)) {
+		const x = v as { rcode: string; flags: string[]; answer: string[];
+		    authority: string[]; additional: string[]; edns: boolean };
+		out.push(`${id}: ${x.rcode} ${x.flags.join(" ")}` +
+		    (x.edns ? "" : " (no EDNS)"));
+		for (const [n, sec] of [["ANSWER", x.answer],
+		    ["AUTHORITY", x.authority], ["ADDITIONAL", x.additional]] as
+		    const)
+			for (const l of sec)
+				out.push(`  ${n.padEnd(10)} ${l}`);
+	}
+	return out.join("\n") + "\n";
+}

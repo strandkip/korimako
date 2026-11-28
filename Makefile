@@ -46,4 +46,9 @@ check: test typecheck build
 dev:
 	npx wrangler dev
 
-.PHONY: all test regress fuzz typecheck build check dev
+# Regenerates src/registry.ts from IANA, the root hints and Cloudflare.
+registry:
+	$(NODE) --experimental-strip-types tools/registry.ts > src/registry.ts.new
+	mv src/registry.ts.new src/registry.ts
+
+.PHONY: all test regress fuzz typecheck build check dev registry
