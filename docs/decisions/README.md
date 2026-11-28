@@ -1,0 +1,12 @@
+# Decisions
+
+The places where korimako departs from, or adds to, the
+[Strandkip conventions](https://github.com/strandkip/conventions), and
+why.
+
+| No.  | Decision | Status |
+|------|----------|--------|
+| [0001](0001-typescript-on-cloudflare-workers.md) | TypeScript on Cloudflare Workers | Proposed |
+| [0002](0002-own-dns-code-no-dependencies.md) | Our own DNS message code, and no runtime dependencies | Proposed |
+| [0003](0003-public-rate-limited-nothing-kept.md) | Public, rate limited, and nothing kept | Accepted |
+| [0004](0004-tests-on-plain-node.md) | Tests on plain Node.js, so they run on OpenBSD | Proposed |
