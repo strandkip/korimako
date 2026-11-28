@@ -16,9 +16,8 @@ korimako's full address. Cloudflare's dashboard moves this setting
 around; as of November 2026 it is not on a Worker's **Settings** page.
 
 If the account has never had a subdomain, the first deploy fails and
-says so. Choosing one then is a matter of opening **Compute**, then
-**Workers & Pages**, and creating any Worker from **Create
-application**, which asks for one; delete that Worker afterwards.
+says so. Running `npx wrangler deploy` once by hand from a clone, after
+`npx wrangler login`, asks for one interactively.
 
 ## 2. Copy the account ID
 
