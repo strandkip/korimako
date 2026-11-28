@@ -25,7 +25,7 @@ import { handleRequest } from "../src/app.ts";
 import { PROTOCOL_VERSIONS } from "../src/mcp.ts";
 import type { Transport } from "../src/query.ts";
 
-interface Sent { how: "doh" | "tcp"; to: string; port?: number;
+interface Sent { how: "doh" | "tcp" | "tls"; to: string; port?: number;
     query: Uint8Array }
 
 /* Answers every A query with 192.0.2.1, and records what it was sent. */
@@ -68,6 +68,11 @@ function fake(opts: { fail?: string; addr?: string } = {}) {
 		async tcp(address, port, query) {
 			sent.push({ how: "tcp", to: address, port, query });
 			clock += 11;
+			return answer(query);
+		},
+		async tls(host, port, query) {
+			sent.push({ how: "tls", to: host, port, query });
+			clock += 13;
 			return answer(query);
 		},
 		random16: () => 0xbeef,
@@ -186,6 +191,41 @@ test("server addresses are used as they are", async () => {
 	    [["tcp", "2001:db8::53", 5353]]);
 });
 
+test("DoT goes to port 853 with the name for the certificate", async () => {
+	const { t, sent } = fake();
+	const r = await call(t, { name: "example.com", server: "dns.quad9.net",
+	    transport: "tls" });
+	assert.equal(r.isError, false, r.text);
+	assert.deepEqual(sent.map((s) => [s.how, s.to, s.port]),
+	    [["tls", "dns.quad9.net", 853]]);
+	assert.equal((sent[0].query[0] << 8) | sent[0].query[1], 0xbeef);
+	assert.match(r.text, /SERVER: dns\.quad9\.net\.#853 over TLS/);
+	const ip = fake();
+	const r2 = await call(ip.t, { name: "example.com", server: "9.9.9.9",
+	    transport: "TLS", port: 8853 });
+	assert.deepEqual(ip.sent.map((s) => [s.how, s.to, s.port]),
+	    [["tls", "9.9.9.9", 8853]]);
+	assert.match(r2.text, /SERVER: 9\.9\.9\.9#8853 over TLS/);
+});
+
+test("DoH goes to any https URL, with ID 0", async () => {
+	for (const [server, url] of [
+		["https://dns.example/dns-query", "https://dns.example/dns-query"],
+		["https://dns.example:443/q?x=1#f", "https://dns.example/q?x=1"],
+		["dns.example", "https://dns.example/dns-query"],
+		["2001:db8::53", "https://[2001:db8::53]/dns-query"],
+	]) {
+		const { t, sent } = fake();
+		const r = await call(t, { name: "example.com", server,
+		    transport: "https" });
+		assert.equal(r.isError, false, r.text);
+		assert.deepEqual(sent.map((s) => [s.how, s.to]), [["doh", url]]);
+		assert.equal(sent[0].query[0] | sent[0].query[1], 0);
+		assert.match(r.text, new RegExp(`SERVER: ${url.replace(
+		    /[.?[\]]/g, "\\$&")} over DoH`));
+	}
+});
+
 test("bad arguments are tool errors, not protocol errors", async () => {
 	const { t, sent } = fake();
 	for (const [args, re] of [
@@ -198,7 +238,21 @@ test("bad arguments are tool errors, not protocol errors", async () => {
 		[{ name: "x", resolver: "google", server: "192.0.2.1" },
 		    /not both/],
 		[{ name: "x", port: 53 }, /only applies with server/],
-		[{ name: "x", server: "192.0.2.1", port: 25 }, /port must be/],
+		[{ name: "x", server: "192.0.2.1", port: 25 }, /port must be 53/],
+		[{ name: "x", server: "192.0.2.1", port: 853 }, /port must be 53/],
+		[{ name: "x", server: "a.example", transport: "tls", port: 53 },
+		    /port must be 853/],
+		[{ name: "x", transport: "tls" }, /only applies with server/],
+		[{ name: "x", server: "a.example", transport: "udp" },
+		    /transport must be/],
+		[{ name: "x", server: "http://a.example/dns-query",
+		    transport: "https" }, /must be https/],
+		[{ name: "x", server: "https://a.example:8443/dns-query",
+		    transport: "https" }, /port 443/],
+		[{ name: "x", server: "https://u:p@a.example/dns-query",
+		    transport: "https" }, /credentials/],
+		[{ name: "x", server: "a.example", transport: "https", port: 1053 },
+		    /does not apply to https/],
 		[{ name: "x", dnssec: "yes" }, /true or false/],
 		[{ name: "x", edns: false, dnssec: true }, /need EDNS/],
 		[{ name: "x", bogus: 1 }, /unknown argument bogus/],

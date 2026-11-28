@@ -47,8 +47,9 @@ export const TOOLS = [
 		    "answer, authority and additional sections with TTLs. " +
 		    "Without server, the query goes over DNS-over-HTTPS to a " +
 		    "public validating resolver (Cloudflare by default). " +
-		    "With server, it goes straight to that name server over " +
-		    "TCP port 53, for asking authoritative servers. Set " +
+		    "With server, it goes straight to that server, over TCP " +
+		    "port 53 by default, or over DoT or DoH with transport. " +
+		    "Set " +
 		    "dnssec to get RRSIG and other DNSSEC records (the DO " +
 		    "bit). Zone transfers are not supported.",
 		inputSchema: {
@@ -74,11 +75,21 @@ export const TOOLS = [
 				server: { type: "string", description:
 				    "A name server to ask directly over TCP, by " +
 				    "IPv4 or IPv6 address or by name, like dig's " +
-				    "@server. Cloudflare's own addresses cannot " +
+				    "@server. Cloudflare's own addresses, " +
+				    "including the name servers of zones hosted " +
+				    "on Cloudflare (*.ns.cloudflare.com), cannot " +
 				    "be reached this way." },
+				transport: { type: "string",
+				    enum: ["tcp", "tls", "https"], description:
+				    "How to reach server: tcp (default; port 53), " +
+				    "tls for DNS over TLS (RFC 7858; port 853, " +
+				    "and the certificate must match server), or " +
+				    "https for DoH (RFC 8484), where server is a " +
+				    "URL such as https://dns.example/dns-query, " +
+				    "or a host name that gets /dns-query." },
 				port: { type: "integer", description:
-				    "The port for server: 53 (default), or from " +
-				    "1024 to 65535." },
+				    "The port for server over tcp or tls: 53 or " +
+				    "853 by default, or from 1024 to 65535." },
 				dnssec: { type: "boolean", description:
 				    "Set the DO bit to ask for DNSSEC records. " +
 				    "Default false." },

@@ -24,8 +24,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
 - `src/mcp.ts`: the MCP JSON-RPC methods and the tool definition.
 - `src/app.ts`: HTTP routing, the rate limiter, body limits.
 - `src/net.ts`: the Workers transport, `fetch` for DoH and `connect`
-  for TCP. It is the only file that imports `cloudflare:sockets`, so
-  the tests never load it.
+  for TCP and TLS. It is the only file that imports
+  `cloudflare:sockets`, so the tests never load it.
 - `src/index.ts`: the Worker's entry point.
 
 ## Rules learnt so far
@@ -36,10 +36,13 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   record `malformed` and falls back to the RFC 3597 form rather than
   failing the message. The decoder throws only `DnsParseError`, and
   `test/fuzz.test.ts` holds it to that.
-- DoH queries use ID 0 (RFC 8484 section 4.1). TCP queries use a random
-  ID and the response is checked against it.
-- A Worker cannot reach Cloudflare's own addresses over `connect()`, and
-  cannot send UDP at all.
+- DoH queries use ID 0 (RFC 8484 section 4.1). TCP and TLS queries use
+  a random ID and the response is checked against it.
+- DoH to a user-given URL is held to https on port 443 with no
+  credentials, so the tool cannot be turned into a web proxy.
+- A Worker cannot reach Cloudflare's own addresses over `connect()`,
+  name servers of Cloudflare-hosted zones included, and cannot send
+  UDP at all.
 - The tests run under plain Node.js with type stripping, so TypeScript
   must stay within erasable syntax: no enums, no namespaces, no
   parameter properties. `erasableSyntaxOnly` in `tsconfig.json`

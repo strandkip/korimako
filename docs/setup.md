@@ -6,53 +6,55 @@ the tests is deployed by GitHub Actions on its own.
 
 You need a Cloudflare account, admin rights on github.com/strandkip, and
 about fifteen minutes. Nothing here needs wrangler on your own machine.
+These steps were checked against Cloudflare's dashboard on 28 November
+2026; it changes often, so expect the odd menu to have moved.
 
-## 1. Find the workers.dev subdomain, or don't
+## 1. Create a placeholder Worker called korimako
 
-Every Cloudflare account has one subdomain of workers.dev, and each
-Worker is served under it as `<worker>.<subdomain>.workers.dev`. You do
-not need to find it before deploying: the deploy in step 5 prints
-korimako's full address. If the account already has a Worker, open
-it under **Compute**, **Workers & Pages**: its **Overview** tab lists
-its **Domains**, and the one under **workers.dev** ends in the
-subdomain. (As of November 2026 this is not on the **Settings** tab.)
+Cloudflare offers a deploy token limited to a single Worker, which is
+the narrowest token there is, but only once that Worker exists. So make
+a placeholder first; the first deploy from GitHub replaces its code.
 
-If the account has never had a subdomain, the first deploy fails and
-says so. Running `npx wrangler deploy` once by hand from a clone, after
-`npx wrangler login`, asks for one interactively.
+1. Sign in at https://dash.cloudflare.com and open **Compute**, then
+   **Workers & Pages**.
+2. Click **Create application**. Asked to select a method, choose
+   **Start with Hello World!** (not **Connect GitHub**: that would have
+   Cloudflare deploy from the repository itself, beside GitHub Actions
+   and without the tests).
+3. Name it exactly `korimako` and deploy it. Decline any offer of a
+   custom domain for now: wrangler deploys from `wrangler.jsonc`, so a
+   domain belongs there, as a `routes` entry, not in the dashboard.
+
+The Worker's **Overview** tab lists its **Domains**; the one under
+**workers.dev** is `korimako.<subdomain>.workers.dev`, which is where
+korimako will answer. For the maintainer's account the subdomain is
+`strandkip`.
 
 ## 2. Copy the account ID
 
-Sign in at https://dash.cloudflare.com and open anything in the
-account. The address bar then reads
+With any page of the account open, the address bar reads
 `https://dash.cloudflare.com/<account-id>/...`: the 32 hexadecimal
 digits after the first slash are the account ID. Copy them for step 4.
 The ID is not secret, but it is not worth publishing either.
 
-## 3. Create an API token for GitHub Actions
+## 3. Create the deploy token
 
-1. Click the person icon at the top right and choose **Profile**.
-2. Choose **API Tokens** on the left, then **Create Token**.
-3. Find the **Edit Cloudflare Workers** template and click **Use
-   template**.
-4. Under **Account Resources**, set **Include** to the account from
-   step 1.
-5. Under **Zone Resources**, set **Include** to **All zones from an
-   account** and the same account. korimako uses no zones, but the
-   template asks for this.
-6. Leave **Client IP Address Filtering** empty, since GitHub's runners
-   have no fixed addresses. You may set a **TTL** if you would rather
-   the token expired; then it must be renewed here and in step 4.
-7. Click **Continue to summary**, then **Create Token**.
-8. Copy the token now. Cloudflare shows it only once. If you lose it,
-   roll it from the API Tokens page and update step 4.
+1. In the `korimako` Worker, open **Settings**, then **Builds**.
+2. Under **API token for external CI/CD**, click **Create token**.
+3. Name it something that says what it is for, such as `korimako
+   GitHub Actions deploy`. Leave the scope as `korimako` and the
+   permissions as they are. No IP filtering, since GitHub's runners
+   have no fixed addresses. No expiry is fine; if you set one, the
+   token must be renewed here and in step 4 when it runs out.
+4. Create it, and copy the token now. Cloudflare shows it only once. If
+   it is lost, make another the same way and update step 4.
 
 ## 4. Give the token to GitHub
 
-1. Open https://github.com/strandkip/korimako and click **Settings**
-   (the tab at the right of the repository's menu bar).
-2. In the left-hand menu, open **Secrets and variables**, then
-   **Actions**.
+1. Open https://github.com/strandkip/korimako/settings/secrets/actions.
+   (The long way: the repository's **Settings** tab, then **Secrets and
+   variables**, then **Actions** on the left.)
+2. Stay on the **Secrets** tab.
 3. On the **Secrets** tab, click **New repository secret**. Name it
    `CLOUDFLARE_API_TOKEN`, paste the token from step 3 into **Secret**,
    and click **Add secret**.
@@ -76,8 +78,7 @@ organisation's **Settings**, **Actions**, **General**.
    step. Near the end it prints the URL it deployed to.
 
 If **deploy** fails with an authentication error, check the two
-secrets. If it says the account has no workers.dev subdomain, see
-step 1. If it complains about the `ratelimits` binding, tell the
+secrets. If it complains about the `ratelimits` binding, tell the
 agent working on korimako, which can deploy without it for now.
 
 ## 6. Check that it answers
@@ -110,6 +111,8 @@ The answer is JSON, with dig-style text in `result.content[0].text`.
 - **Workers & Pages**, then **korimako**, shows request counts and
   errors. Workers Logs are off on purpose; see
   [decision 0003](decisions/0003-public-rate-limited-nothing-kept.md).
-- To take korimako offline, open it under **Workers & Pages**, then
-  **Settings**, and either turn off the workers.dev route under
-  **Domains & Routes** or delete the Worker at the bottom of the page.
+- To take korimako offline, open it under **Workers & Pages**: its
+  **Overview** tab lists its domains, where the workers.dev one can be
+  turned off, and **Settings**, **Danger zone** deletes the Worker.
+  Either way, the next push to `main` deploys it again unless the
+  `deploy` job is removed first.

@@ -22,8 +22,9 @@ It offers one tool, `dns_query`, which works like `dig`:
 | `type`     | `A`          | A mnemonic (`MX`, `DS`, `HTTPS`, ...) or `TYPEnnn`. |
 | `class`    | `IN`         | `IN`, `CH`, `HS` or `CLASSnnn`. |
 | `resolver` | `cloudflare` | `cloudflare`, `google` or `quad9`, asked over DoH. |
-| `server`   |              | A name server to ask directly over TCP, by address or name. |
-| `port`     | `53`         | With `server`: 53, or from 1024 to 65535. |
+| `server`   |              | A server to ask directly, by address or name, or a DoH URL. |
+| `transport`| `tcp`        | With `server`: `tcp`, `tls` (DoT) or `https` (DoH). |
+| `port`     | `53` or `853`| With `server` over `tcp` or `tls`: the default, or from 1024 to 65535. |
 | `dnssec`   | `false`      | Set DO, to get RRSIGs and the rest. |
 | `cd`       | `false`      | Set CD (checking disabled). |
 | `rd`       | `true`       | Set RD (recursion desired). |
@@ -45,10 +46,15 @@ ISO 8601 dates, and SVCB and HTTPS parameters taken apart.
 
 Without `server`, the query goes as an RFC 8484 DoH POST in wire format
 to a public validating resolver, so AD in the answer is meaningful.
-With `server`, it goes straight to that server over TCP (RFC 7766),
-because a Worker cannot send UDP. A Worker also cannot open TCP to
-Cloudflare's own addresses, so `server: 1.1.1.1` will not work; use
-`resolver: cloudflare` instead.
+With `server`, it goes straight to that server: over TCP (RFC 7766) by
+default, because a Worker cannot send UDP; over TLS (RFC 7858) with
+`transport: tls`, where the certificate must match the name or address
+given; or over DoH with `transport: https`, where `server` is an https
+URL on port 443, or a host that gets `/dns-query`. Nothing over UDP or
+QUIC is possible from a Worker, so there is no DoQ or DoH over HTTP/3. A
+Worker also cannot open TCP to Cloudflare's own addresses, so neither
+`server: 1.1.1.1` nor any Cloudflare-hosted name server
+(`*.ns.cloudflare.com`) can be asked directly; use a resolver instead.
 
 Zone transfers are not supported.
 

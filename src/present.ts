@@ -102,10 +102,13 @@ export function digText(r: QueryResult): string {
 	out.push("");
 	out.push(`;; Query time: ${r.elapsedMs} msec`);
 	const s = r.server;
-	out.push(s.transport === "DoH" ?
-	    `;; SERVER: ${s.resolver} (${s.url}) over DoH` :
-	    `;; SERVER: ${s.address}#${s.port}` +
-	    (s.name ? ` (${s.name})` : "") + " over TCP");
+	if (s.transport === "DoH")
+		out.push(";; SERVER: " + (s.resolver ? `${s.resolver} (${s.url})` :
+		    s.url) + " over DoH");
+	else
+		out.push(`;; SERVER: ${s.address ?? s.name}#${s.port}` +
+		    (s.address && s.name ? ` (${s.name})` : "") +
+		    ` over ${s.transport}`);
 	out.push(`;; WHEN: ${r.when}`);
 	out.push(`;; MSG SIZE  rcvd: ${m.size}`);
 	return out.join("\n") + "\n";
