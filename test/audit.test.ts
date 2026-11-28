@@ -351,6 +351,9 @@ test("a zone on Cloudflare addresses falls back to the resolver", async () => {
 	assert.ok(!r.sent.some((s) => (s as { to: string }).to
 	    .startsWith("172.64.")));
 	assert.equal(r.summary.validation, "secure");
+	/* The same NS set, without aa from the resolver, is no difference. */
+	assert.ok(!r.findings.some((f) => f.code === "parent-child-ns-differ"),
+	    JSON.stringify(r.findings, null, 1));
 });
 
 test("an IPv6 blackout at the vantage point is one notice", async () => {

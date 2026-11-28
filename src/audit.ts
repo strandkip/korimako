@@ -898,12 +898,12 @@ class Audit {
 
 	/* Servers the child lists at its apex that the parent does not. */
 	async childOnlyServers(z: Zone): Promise<void> {
-		if (z.viaResolver)
-			return;
 		const added: Server[] = [];
 		for (const r of this.recs) {
+			/* Through the resolver, the apex NS set has no aa. */
 			if (r.zone !== z || r.role !== "child" || r.qtype !== T.NS ||
-			    r.msg === undefined || !r.msg.header.aa)
+			    r.msg === undefined || !(r.msg.header.aa ||
+			    (z.viaResolver && r.transport === "doh")))
 				continue;
 			for (const rr of r.msg.answer)
 				if (rr.type === T.NS && sameName(ownerOf(rr), z.name)) {
@@ -923,7 +923,7 @@ class Audit {
 						this.addAddress(s, rr.fields.address, "child");
 				}
 		}
-		if (added.length === 0)
+		if (added.length === 0 || z.viaResolver)
 			return;
 		await this.resolveMissing(z);
 		if (z.mode === "full")
@@ -931,8 +931,10 @@ class Audit {
 	}
 
 	/*
-	 * The child's own A and AAAA for in-bailiwick NS names, from two
-	 * of its addresses, to compare with the parent's glue.
+	 * The child's own A and AAAA for in-bailiwick NS names, each from
+	 * two of its addresses, to compare with the parent's glue. The
+	 * names are spread over the addresses, so that no one address
+	 * runs into the per-address limit.
 	 */
 	async glueChecks(z: Zone): Promise<void> {
 		if (z.viaResolver || z.parent === null)
@@ -941,13 +943,23 @@ class Audit {
 		    isSubdomain(lowerName(parseName(s.name)), z.name));
 		if (names.length === 0)
 			return;
-		const at = this.addresses(z).filter(({ a }) => a.reach === "tcp")
-		    .slice(0, 2);
+		const at = this.addresses(z).filter(({ a }) => a.reach === "tcp");
+		if (at.length === 0)
+			return;
 		const types = [T.A, T.AAAA].filter((t) =>
 		    this.families.has(t === T.A ? 4 : 6));
-		await this.run(at.map(({ s, a }) => () => this.batch(z, s, a,
-		    names.flatMap((n) => types.map((t) => ({ role: "glue" as Role,
-		    qname: parseName(n.name), qtype: t }))))));
+		const jobs = at.map(() => [] as { role: Role; qname: Name;
+		    qtype: number }[]);
+		names.forEach((n, i) => {
+			const pick = new Set([(2 * i) % at.length,
+			    (2 * i + 1) % at.length]);
+			for (const k of pick)
+				for (const t of types)
+					jobs[k].push({ role: "glue", qname: parseName(n.name),
+					    qtype: t });
+		});
+		await this.run(at.flatMap(({ s, a }, k) => jobs[k].length === 0 ?
+		    [] : [() => this.batch(z, s, a, jobs[k])]));
 	}
 
 	/* ---- Analysis ---- */
