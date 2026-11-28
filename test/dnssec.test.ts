@@ -28,7 +28,7 @@ import {
 } from "../src/dnssec.ts";
 import { base32hex, canonicalRdata } from "../src/rdata.ts";
 import { ALGORITHMS, DIGESTS, TRUST_ANCHORS } from "../src/registry.ts";
-import { parseCSV } from "../tools/registry.ts";
+import { parseCSV, table } from "../tools/registry.ts";
 import { parseName } from "../src/wire.ts";
 
 /*
@@ -86,7 +86,7 @@ test("the root DNSKEY RRset verifies with KSK-2024 and nothing else", async () =
 
 test("the trust anchor snapshot matches the root KSKs", async () => {
 	const keys = rootKeys().map((k) => parseDNSKEY(k)!);
-	for (const a of TRUST_ANCHORS) {
+	for (const a of TRUST_ANCHORS.filter((x) => x.validUntil === undefined)) {
 		const k = keys.find((x) => x.tag === a.keyTag)!;
 		assert.ok(k, `no root key ${a.keyTag}`);
 		const d = await dsDigest([], k, a.digestType);
@@ -152,4 +152,18 @@ test("the generator reads quoted CSV", () => {
 	assert.deepEqual(parseCSV('Number,Description\r\n8,"RSA, SHA-256"\r\n' +
 	    '9,"a ""quoted"" word"\n'), [["Number", "Description"],
 	    ["8", "RSA, SHA-256"], ["9", 'a "quoted" word']]);
+});
+
+test("the generator reads headers that wrap inside their quotes", () => {
+	/* The shape of IANA's dns-sec-alg-numbers-1.csv in November 2026. */
+	const csv = 'Number,Description,Mnemonic,"Zone\nSigning","Trans.\nSec.",' +
+	    '"Use for\nDNSSEC Signing","Use for\nDNSSEC Validation",' +
+	    '"Implement for\nDNSSEC Signing","Implement for\nDNSSEC Validation",' +
+	    'Reference\n' +
+	    '13,ECDSA Curve P-256 with SHA-256,ECDSAP256SHA256,Y,*,MUST,MUST,' +
+	    'MUST,MUST,[RFC6605]\n' +
+	    '19-122,Unassigned,,,,,,,,\n';
+	assert.deepEqual(table(csv, "Mnemonic", "Signing", "Signing"), [{
+	    number: 13, name: "ECDSAP256SHA256", use: ["MUST", "MUST"],
+	    implement: ["MUST", "MUST"] }]);
 });

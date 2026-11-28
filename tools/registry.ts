@@ -92,12 +92,16 @@ interface Entry {
 	implement: [string, string];
 }
 
-function table(csv: string, nameCol: string, use: string,
+const flat = (s: string) => s.replace(/\s+/g, " ").trim();
+
+export function table(csv: string, nameCol: string, use: string,
     impl: string): Entry[] {
 	const rows = parseCSV(csv);
-	const head = rows[0].map((h) => h.trim().toLowerCase());
+	/* IANA's headers wrap across lines inside their quotes. */
+	const norm = (h: string) => flat(h).toLowerCase();
+	const head = rows[0].map(norm);
 	const col = (h: string) => {
-		const i = head.indexOf(h.toLowerCase());
+		const i = head.indexOf(norm(h));
 		if (i < 0)
 			throw new Error(`no column "${h}" in ${head.join(", ")}`);
 		return i;
@@ -112,13 +116,13 @@ function table(csv: string, nameCol: string, use: string,
 	for (const r of rows.slice(1)) {
 		if (!/^[0-9]+$/.test(r[num].trim()))
 			continue;		/* a range: unassigned or reserved */
-		const v = cols.map((c) => (r[c] ?? "").trim());
+		const v = cols.map((c) => flat(r[c] ?? ""));
 		if (v.every((x) => x === ""))
 			continue;
 		for (const x of v)
 			if (!LEVELS.includes(x))
 				throw new Error(`row ${r[num]}: unknown level "${x}"`);
-		out.push({ number: Number(r[num]), name: r[nm].trim(),
+		out.push({ number: Number(r[num]), name: flat(r[nm]),
 		    use: [v[0], v[1]], implement: [v[2], v[3]] });
 	}
 	return out;
