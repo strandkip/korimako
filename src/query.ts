@@ -37,6 +37,12 @@ export interface Transport {
 	/* Send a query over TCP (RFC 7766), returning the response. */
 	tcp(address: string, port: number, query: Uint8Array,
 	    timeoutMs: number): Promise<Uint8Array>;
+	/*
+	 * The same over TLS (RFC 7858). host is a name or an address, and
+	 * the server's certificate must match it.
+	 */
+	tls(host: string, port: number, query: Uint8Array,
+	    timeoutMs: number): Promise<Uint8Array>;
 	random16(): number;
 	now(): number;
 }
@@ -58,6 +64,7 @@ export interface QueryArgs {
 	class?: string;
 	resolver?: string;
 	server?: string;
+	transport?: string;
 	port?: number;
 	dnssec?: boolean;
 	cd?: boolean;
@@ -75,7 +82,7 @@ export interface QueryResult {
 		edns: { udp: number; do: boolean; nsid: boolean } | null;
 	};
 	server: {
-		transport: "DoH" | "TCP";
+		transport: "DoH" | "TCP" | "TLS";
 		resolver?: string;
 		url?: string;
 		name?: string;
@@ -118,6 +125,34 @@ function str(v: unknown, name: string): string | undefined {
 	if (typeof v !== "string")
 		throw new DnsInputError(`${name} must be a string`);
 	return v;
+}
+
+/*
+ * A DoH URL from the server argument: a whole https URL, or a host name
+ * or address, which gets /dns-query. Only https on port 443, and no
+ * credentials, so the tool cannot be used to fetch arbitrary things.
+ */
+export function dohURL(server: string): string {
+	let s = server.trim();
+	if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+		if (isIPv6(s))
+			s = `[${s}]`;
+		s = `https://${s}/dns-query`;
+	}
+	let u: URL;
+	try {
+		u = new URL(s);
+	} catch {
+		throw new DnsInputError(`not a valid DoH URL: ${server}`);
+	}
+	if (u.protocol !== "https:")
+		throw new DnsInputError("DoH URLs must be https");
+	if (u.port !== "" && u.port !== "443")
+		throw new DnsInputError("DoH URLs must use port 443");
+	if (u.username !== "" || u.password !== "")
+		throw new DnsInputError("DoH URLs may not carry credentials");
+	u.hash = "";
+	return u.toString();
 }
 
 /* Find an address for a server given by name, over DoH. */
@@ -165,23 +200,34 @@ export async function runQuery(t: Transport, args: QueryArgs):
 
 	const resolverArg = str(args.resolver, "resolver");
 	const serverArg = str(args.server, "server");
+	const transportArg = str(args.transport, "transport");
 	if (resolverArg !== undefined && serverArg !== undefined)
 		throw new DnsInputError("give a resolver or a server, not both");
+	if (transportArg !== undefined && serverArg === undefined)
+		throw new DnsInputError("transport only applies with server");
+	const transport = (transportArg ?? "tcp").toLowerCase();
+	if (transport !== "tcp" && transport !== "tls" && transport !== "https")
+		throw new DnsInputError("transport must be tcp, tls or https");
 
-	let port = 53;
+	let port = transport === "tls" ? 853 : 53;
 	if (args.port !== undefined && args.port !== null) {
 		if (serverArg === undefined)
 			throw new DnsInputError("port only applies with server");
+		if (transport === "https")
+			throw new DnsInputError(
+			    "port does not apply to https; DoH uses 443");
+		const ok = transport === "tls" ? 853 : 53;
 		if (typeof args.port !== "number" || !Number.isInteger(args.port) ||
-		    !(args.port === 53 || (args.port >= 1024 &&
+		    !(args.port === ok || (args.port >= 1024 &&
 		    args.port <= 65535)))
 			throw new DnsInputError(
-			    "port must be 53, or from 1024 to 65535");
+			    `port must be ${ok}, or from 1024 to 65535`);
 		port = args.port;
 	}
 
-	const doh = serverArg === undefined;
-	const id = doh ? 0 : t.random16();	/* RFC 8484 section 4.1 */
+	/* RFC 8484 section 4.1: ID 0 over DoH, for caches. */
+	const doh = serverArg === undefined || transport === "https";
+	const id = doh ? 0 : t.random16();
 	const query = encodeQuery({ id, name: labels, type, class: klass,
 	    rd, cd, ad: true, edns, do: dnssec, udpSize: UDP_SIZE, nsid });
 
@@ -192,14 +238,15 @@ export async function runQuery(t: Transport, args: QueryArgs):
 			class: className(klass), flags,
 			edns: edns ? { udp: UDP_SIZE, do: dnssec, nsid } : null,
 		},
-		server: { transport: doh ? "DoH" : "TCP" },
+		server: { transport: doh ? "DoH" : transport === "tls" ?
+		    "TLS" : "TCP" },
 		when: new Date(t.now()).toISOString(),
 		warnings: [],
 	};
 
 	let raw: Uint8Array;
 	let start: number;
-	if (doh) {
+	if (serverArg === undefined) {
 		const resolver = (resolverArg ?? DEFAULT_RESOLVER).toLowerCase();
 		const url = RESOLVERS[resolver];
 		if (url === undefined)
@@ -209,21 +256,37 @@ export async function runQuery(t: Transport, args: QueryArgs):
 		result.server.url = url;
 		start = t.now();
 		raw = await t.doh(url, query, TIMEOUT_MS);
+	} else if (transport === "https") {
+		const url = dohURL(serverArg);
+		result.server.url = url;
+		start = t.now();
+		raw = await t.doh(url, query, TIMEOUT_MS);
 	} else {
 		const s = serverArg.trim().replace(/^\[(.*)\]$/, "$1");
 		let address: string;
-		if (isIPv4(s))
+		if (isIPv4(s) || isIPv6(s))
 			address = s;
-		else if (isIPv6(s))
-			address = s;
-		else {
+		else if (transport === "tls") {
+			/*
+			 * The certificate is checked against the name, so
+			 * connect() is given the name and finds the address.
+			 */
+			result.server.name = nameText(parseName(s));
+			address = s.replace(/\.$/, "");
+		} else {
 			result.server.name = nameText(parseName(s));
 			address = await addressOf(t, s);
 		}
-		result.server.address = address;
 		result.server.port = port;
 		start = t.now();
-		raw = await t.tcp(address, port, query, TIMEOUT_MS);
+		if (transport === "tls") {
+			if (result.server.name === undefined)
+				result.server.address = address;
+			raw = await t.tls(address, port, query, TIMEOUT_MS);
+		} else {
+			result.server.address = address;
+			raw = await t.tcp(address, port, query, TIMEOUT_MS);
+		}
 	}
 	const elapsedMs = t.now() - start;
 	const message = decodeMessage(raw);
