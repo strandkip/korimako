@@ -16,6 +16,21 @@
 			"name": "LIMITER",
 			"namespace_id": "1053",
 			"simple": { "limit": 120, "period": 60 }
+		},
+		// dns_audit, per client address: 6 audits a minute.
+		{
+			"name": "AUDIT_LIMITER",
+			"namespace_id": "1054",
+			"simple": { "limit": 6, "period": 60 }
 		}
-	]
+	],
+	// dns_audit for the whole service: one counter, AUDITS_PER_HOUR in
+	// src/app.ts. It holds the current hour and a count, nothing else.
+	"durable_objects": {
+		"bindings": [{ "name": "AUDITS", "class_name": "AuditCounter" }]
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["AuditCounter"] }],
+	// A ceiling in case the code ever forgets its own budget: an audit
+	// sends at most 1,000 queries (src/audit.ts, LIMITS).
+	"limits": { "cpu_ms": 10000, "subrequests": 1100 }
 }

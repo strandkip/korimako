@@ -530,3 +530,84 @@ function decode(r: Reader, type: number, klass: number): Decoded | null {
 	}
 	return null;
 }
+
+/* A name in uncompressed wire format, lowercased if asked. */
+export function nameWire(labels: Uint8Array[], lower: boolean): Uint8Array {
+	let n = 1;
+	for (const l of labels)
+		n += l.length + 1;
+	const out = new Uint8Array(n);
+	let p = 0;
+	for (const l of labels) {
+		out[p++] = l.length;
+		for (const c of l)
+			out[p++] = lower && c >= 0x41 && c <= 0x5a ? c + 32 : c;
+	}
+	out[p] = 0;
+	return out;
+}
+
+/*
+ * The layout of RDATA that holds names: "n" a name, "2" "4" "6" "18"
+ * that many fixed octets, "s" a character string, "*" the rest. These
+ * are the types whose names may be compressed or must be lowercased.
+ */
+const LAYOUTS: { [type: number]: string[] } = {
+	2: ["n"], 3: ["n"], 4: ["n"], 5: ["n"], 7: ["n"], 8: ["n"],
+	9: ["n"], 12: ["n"], 39: ["n"],
+	6: ["n", "n", "20"],
+	14: ["n", "n"], 17: ["n", "n"],
+	15: ["2", "n"], 18: ["2", "n"], 21: ["2", "n"], 36: ["2", "n"],
+	26: ["2", "n", "n"],
+	33: ["6", "n"],
+	35: ["4", "s", "s", "s", "n"],
+	46: ["18", "n", "*"],
+	47: ["n", "*"],
+};
+
+/*
+ * RFC 4034 section 6.2 item 3, less NSEC as RFC 6840 section 5.1 says:
+ * the types whose embedded names are lowercased in canonical form.
+ */
+const LOWERCASE = new Set([2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15, 17, 18,
+    21, 26, 33, 35, 36, 39, 46]);
+
+/*
+ * RDATA in canonical form (RFC 4034 section 6.2): names expanded and,
+ * for the types listed above, lowercased. Other types are returned as
+ * they arrived. Throws DnsParseError on malformed RDATA.
+ */
+export function canonicalRdata(buf: Uint8Array, off: number, len: number,
+    type: number): Uint8Array {
+	const layout = LAYOUTS[type];
+	if (layout === undefined)
+		return buf.slice(off, off + len);
+	const r = new Reader(buf, off, off + len);
+	const lower = LOWERCASE.has(type);
+	const parts: Uint8Array[] = [];
+	for (const f of layout) {
+		if (f === "n")
+			parts.push(nameWire(r.name(), lower));
+		else if (f === "s") {
+			r.need(1);
+			parts.push(r.bytes(r.buf[r.pos] + 1));
+		}
+		else if (f === "*")
+			parts.push(r.rest());
+		else
+			parts.push(r.bytes(Number(f)));
+	}
+	if (r.left() > 0)
+		throw new DnsParseError(
+		    `${r.left()} octets left over in ${typeName(type)} RDATA`);
+	let n = 0;
+	for (const p of parts)
+		n += p.length;
+	const out = new Uint8Array(n);
+	n = 0;
+	for (const p of parts) {
+		out.set(p, n);
+		n += p.length;
+	}
+	return out;
+}

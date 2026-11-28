@@ -22,7 +22,7 @@
  * 255 octets.
  */
 
-import { decodeRdata } from "./rdata.ts";
+import { canonicalRdata, decodeRdata } from "./rdata.ts";
 
 export class DnsParseError extends Error {
 	constructor(message: string) {
@@ -67,6 +67,8 @@ export interface Record {
 	rdata: string;		/* presentation format */
 	fields?: { [k: string]: unknown };
 	malformed?: string;	/* why the RDATA could not be decoded */
+	owner?: Uint8Array[];	/* the owner name's labels */
+	wire?: Uint8Array;	/* RDATA in canonical form, RFC 4034 6.2 */
 }
 
 export interface EdnsOption {
@@ -373,7 +375,7 @@ function readRecord(r: Reader): { rr: Record; raw: Uint8Array;
 	const raw = r.bytes(rdlength);
 	const rr: Record = {
 		name: nameText(owner), type, class: klass, ttl, rdlength,
-		rdata: "",
+		rdata: "", owner,
 	};
 	if (type !== 41) {
 		try {
@@ -387,6 +389,14 @@ function readRecord(r: Reader): { rr: Record; raw: Uint8Array;
 				throw e;
 			rr.malformed = e.message;
 			rr.rdata = genericRdata(raw);
+		}
+		try {
+			rr.wire = rr.malformed ? raw.slice() :
+			    canonicalRdata(r.buf, rdstart, rdlength, type);
+		} catch (e) {
+			if (!(e instanceof DnsParseError))
+				throw e;
+			rr.wire = raw.slice();
 		}
 	}
 	return { rr, raw, rdstart };

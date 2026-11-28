@@ -20,6 +20,7 @@
  * no server-sent events, no state kept between requests.
  */
 
+import { LIMITS, auditText, runAudit } from "./audit.ts";
 import { digText } from "./present.ts";
 import { RESOLVERS, type Transport, runQuery, toJSON } from "./query.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
@@ -34,7 +35,10 @@ const INSTRUCTIONS = "korimako makes DNS queries on your behalf, for " +
     "would use dig. By default it asks a public validating resolver " +
     "over DoH, so the AD flag in the answer means the resolver " +
     "validated it with DNSSEC; give server to ask a particular name " +
-    "server directly over TCP instead.";
+    "server directly over TCP instead. Use dns_audit to check a " +
+    "delegation from the root down: it asks every authoritative " +
+    "server at every address, validates DNSSEC, and lists what is " +
+    "broken or inconsistent.";
 
 export const TOOLS = [
 	{
@@ -122,7 +126,70 @@ export const TOOLS = [
 			openWorldHint: true,
 		},
 	},
+	{
+		name: "dns_audit",
+		title: "DNS delegation audit",
+		description: "Audit the delegation chain of a name, from the " +
+		    "root down, the way a careful DNS operator would. At each " +
+		    "zone cut it asks every parent and child name server, at " +
+		    "every address, over TCP: the referral (NS, glue, DS) " +
+		    "and the child's apex (SOA, NS, DNSKEY, CDS, CDNSKEY). " +
+		    "It compares them, validates DNSSEC from the root trust " +
+		    "anchor (DS against DNSKEY, RRSIGs, validity windows, NSEC " +
+		    "and NSEC3 proofs), checks algorithms and digest types " +
+		    "against the IANA registries (RFC 9904), and compares the " +
+		    "final answer across the authoritative servers. It " +
+		    "returns findings, each with a severity (error, warning, " +
+		    "notice), the servers involved and the query ids it rests " +
+		    "on, then every query and every distinct response as " +
+		    "evidence. The final zone and its parent are audited at " +
+		    "every address; the cuts above are sampled unless " +
+		    "thorough is set. Servers on Cloudflare's own addresses " +
+		    "cannot be reached from here; those zones are read " +
+		    "through 1.1.1.1 and marked as not authoritative. One " +
+		    "vantage point, TCP only.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				name: { type: "string", description:
+				    "The name to audit, e.g. www.example.com." },
+				type: { type: "string", description:
+				    "The type asked for at the end of the walk. " +
+				    "Defaults to A." },
+				thorough: { type: "boolean", description:
+				    "Audit every zone cut at every address, not " +
+				    "only the last two. Default false." },
+				families: { type: "array", items: { type: "string",
+				    enum: ["ipv4", "ipv6"] }, description:
+				    "Address families to use. Default both." },
+				max_queries: { type: "integer", description:
+				    `Query budget, default ${LIMITS.queries}, at ` +
+				    `most ${LIMITS.queriesMax}.` },
+				time_limit_ms: { type: "integer", description:
+				    `Time budget in ms, default ${LIMITS.timeMs}, ` +
+				    `at most ${LIMITS.timeMaxMs}.` },
+				format: { type: "string", enum: ["text", "json"],
+				    description: "text (default) or json." },
+			},
+			required: ["name"],
+			additionalProperties: false,
+		},
+		annotations: {
+			title: "DNS delegation audit",
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		},
+	},
 ];
+
+/* What a tools/call needs from the Worker beyond the network. */
+export interface CallContext {
+	colo?: string;
+	/* Returns an error message if this audit may not run now. */
+	admitAudit?: () => Promise<string | null>;
+}
 
 type Id = string | number | null;
 
@@ -145,18 +212,22 @@ function isObject(v: unknown): v is { [k: string]: unknown } {
 	return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
-async function callTool(t: Transport, params: unknown) {
+async function callTool(t: Transport, params: unknown,
+    ctx: CallContext) {
 	if (!isObject(params) || typeof params.name !== "string")
 		throw new RpcError(-32602, "tools/call needs a tool name");
-	if (params.name !== "dns_query")
+	const tool = TOOLS.find((x) => x.name === params.name);
+	if (tool === undefined)
 		throw new RpcError(-32602, `unknown tool ${params.name}`);
 	const args = params.arguments ?? {};
 	if (!isObject(args))
 		throw new RpcError(-32602, "arguments must be an object");
-	const known = Object.keys(TOOLS[0].inputSchema.properties);
+	const known = Object.keys(tool.inputSchema.properties);
 	for (const k of Object.keys(args))
 		if (!known.includes(k))
 			return toolError(`unknown argument ${k}`);
+	if (tool.name === "dns_audit")
+		return callAudit(t, args, ctx);
 	const format = args.format ?? "dig";
 	if (format !== "dig" && format !== "json")
 		return toolError("format must be dig or json");
@@ -176,6 +247,32 @@ async function callTool(t: Transport, params: unknown) {
 	}
 }
 
+async function callAudit(t: Transport, args: { [k: string]: unknown },
+    ctx: CallContext) {
+	const format = args.format ?? "text";
+	if (format !== "text" && format !== "json")
+		return toolError("format must be text or json");
+	try {
+		const r = await (async () => {
+			/* Check the arguments before spending an admission. */
+			if (typeof args.name !== "string")
+				throw new DnsInputError("name is required");
+			const refused = ctx.admitAudit ? await ctx.admitAudit() :
+			    null;
+			if (refused !== null)
+				throw new DnsInputError(refused);
+			return runAudit(t, args, { colo: ctx.colo });
+		})();
+		const text = format === "json" ? JSON.stringify(r, null, 1) :
+		    auditText(r);
+		return { content: [{ type: "text", text }], isError: false };
+	} catch (e) {
+		if (e instanceof DnsInputError)
+			return toolError(e.message);
+		throw e;
+	}
+}
+
 function toolError(message: string) {
 	return { content: [{ type: "text", text: message }], isError: true };
 }
@@ -188,7 +285,8 @@ class RpcError extends Error {
 	}
 }
 
-async function one(t: Transport, m: unknown): Promise<unknown | null> {
+async function one(t: Transport, m: unknown, ctx: CallContext):
+    Promise<unknown | null> {
 	if (!isObject(m) || m.jsonrpc !== "2.0")
 		return error(null, -32600, "not a JSON-RPC 2.0 message");
 	const rpc = m as unknown as Rpc;
@@ -221,7 +319,7 @@ async function one(t: Transport, m: unknown): Promise<unknown | null> {
 		case "tools/list":
 			return result(id, { tools: TOOLS });
 		case "tools/call":
-			return result(id, await callTool(t, rpc.params));
+			return result(id, await callTool(t, rpc.params, ctx));
 		case "resources/list":
 			return result(id, { resources: [] });
 		case "prompts/list":
@@ -241,14 +339,19 @@ async function one(t: Transport, m: unknown): Promise<unknown | null> {
  * 2025-03-26 revision, a batch. Returns null when nothing needs to be
  * sent back, which is HTTP 202.
  */
-export async function handleRpc(t: Transport, body: unknown):
-    Promise<unknown | null> {
+export async function handleRpc(t: Transport, body: unknown,
+    ctx: CallContext = {}): Promise<unknown | null> {
 	if (Array.isArray(body)) {
 		if (body.length === 0)
 			return error(null, -32600, "empty batch");
-		const out = (await Promise.all(body.map((m) => one(t, m))))
-		    .filter((x) => x !== null);
+		const out = [];
+		/* One at a time, so that a batch of audits runs in series. */
+		for (const m of body) {
+			const x = await one(t, m, ctx);
+			if (x !== null)
+				out.push(x);
+		}
 		return out.length ? out : null;
 	}
-	return one(t, body);
+	return one(t, body, ctx);
 }

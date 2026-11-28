@@ -43,6 +43,14 @@ export interface Transport {
 	 */
 	tls(host: string, port: number, query: Uint8Array,
 	    timeoutMs: number): Promise<Uint8Array>;
+	/*
+	 * Several queries to one address over one TCP connection, pipelined
+	 * (RFC 7766 section 6.2.1.1). Each answer, or the error for it, is
+	 * returned in the order asked. Optional: without it, dns_audit
+	 * sends the queries one connection at a time.
+	 */
+	tcpMany?(address: string, port: number, queries: Uint8Array[],
+	    timeoutMs: number): Promise<(Uint8Array | Error)[]>;
 	random16(): number;
 	now(): number;
 }

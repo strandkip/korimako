@@ -19,6 +19,8 @@
 import { type Env, handleRequest } from "./app.ts";
 import { workersTransport } from "./net.ts";
 
+export { AuditCounter } from "./counter.ts";
+
 export default {
 	fetch(req: Request, env: Env): Promise<Response> {
 		return handleRequest(req, env, workersTransport);
