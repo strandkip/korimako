@@ -141,7 +141,10 @@ export const TOOLS = [
 		    "final answer across the authoritative servers. It " +
 		    "returns findings, each with a severity (error, warning, " +
 		    "notice), the servers involved and the query ids it rests " +
-		    "on, then every query and every distinct response as " +
+		    "on; then each denial-of-existence proof step by step " +
+		    "(closest encloser, next closer name, wildcard, and the " +
+		    "NSEC or NSEC3 record that matches or covers each); then " +
+		    "every query and every distinct response as " +
 		    "evidence. The final zone and its parent are audited at " +
 		    "every address; the cuts above are sampled unless " +
 		    "thorough is set. Servers on Cloudflare's own addresses " +

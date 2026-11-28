@@ -306,8 +306,9 @@ async function importKey(k: DNSKEY): Promise<Imported> {
 }
 
 /*
- * Might this code check signatures of this algorithm? Ed448 is missing
- * from some WebCrypto implementations, which only an import shows.
+ * Might this code check signatures of this algorithm? Only an import
+ * shows for sure: Cloudflare Workers has no Ed448, since its WebCrypto
+ * is built on BoringSSL, though Node.js, where the tests run, has it.
  */
 export function algorithmKnown(a: number): boolean {
 	return ALGOS[a] !== undefined;
@@ -503,10 +504,58 @@ function nsec3Matches(n: NSEC3, h: Uint8Array): boolean {
 	return cmpBytes(n.hash, h) === 0;
 }
 
-export type Denial = { ok: true; how: string; optOut?: boolean } |
-    { ok: false; why: string };
+/*
+ * One step of a denial proof, kept so that dns_audit can say which
+ * record proves what: the name the step is about, its NSEC3 hash, and
+ * the NSEC or NSEC3 record that matches or covers it, if any.
+ */
+export interface Step {
+	role: "qname" | "delegation" | "closest encloser" | "next closer" |
+	    "wildcard";
+	name: Name;
+	hash?: Uint8Array;
+	relation: "matches" | "covers" | "no match" | "not covered";
+	nsec?: NSEC;
+	nsec3?: NSEC3;
+	/* What the step needs of the record, and whether it has it. */
+	check?: string;
+	ok: boolean;
+}
 
-const TYPE_NS = 2, TYPE_SOA = 6, TYPE_CNAME = 5, TYPE_DS = 43;
+interface Proof {
+	steps: Step[];
+	/* NSEC3 records left out, and why (RFC 5155 sections 8.1, 8.2). */
+	ignored?: string[];
+	/* The NSEC3 parameters the proof was worked with. */
+	params?: { iterations: number; salt: Uint8Array };
+}
+
+/*
+ * optOut marks a proof that rests on an opt-out NSEC3 covering the
+ * next closer name. Such a proof holds, but RFC 5155 section 9.2 says
+ * the answer is not authenticated: an unsigned delegation could be
+ * there.
+ */
+export type Denial = Proof & ({ ok: true; how: string; optOut?: boolean } |
+    { ok: false; why: string });
+
+export type DenialKind = "nxdomain" | "nodata" | "nods" | "wildcard";
+
+const TYPE_NS = 2, TYPE_SOA = 6, TYPE_CNAME = 5, TYPE_DNAME = 39,
+    TYPE_DS = 43;
+
+const WILD = Uint8Array.of(0x2a);
+
+/* Neither qtype nor CNAME in the bit map: RFC 4035 3.1.3.1, 5155 8.5. */
+function noType(types: Set<number>, qtype: number): boolean {
+	return !types.has(qtype) && !types.has(TYPE_CNAME);
+}
+
+/* NS without DS or SOA: an unsigned delegation (RFC 5155 section 8.9). */
+function unsignedCut(types: Set<number>): boolean {
+	return types.has(TYPE_NS) && !types.has(TYPE_DS) &&
+	    !types.has(TYPE_SOA);
+}
 
 /*
  * Does this set of NSEC records, all already checked to be validly
@@ -516,52 +565,66 @@ const TYPE_NS = 2, TYPE_SOA = 6, TYPE_CNAME = 5, TYPE_DS = 43;
  */
 export function proveNSEC(nsecs: NSEC[], zone: Name, qname: Name,
     qtype: number, kind: "nxdomain" | "nodata" | "nods"): Denial {
-	const match = nsecs.find((n) => sameName(n.owner, qname));
+	const steps: Step[] = [];
+	const fail = (why: string): Denial => ({ ok: false, why, steps });
+	const match = (role: Step["role"], name: Name, check?: string,
+	    test?: (n: NSEC) => boolean) => {
+		const n = nsecs.find((x) => sameName(x.owner, name));
+		steps.push({ role, name, relation: n ? "matches" : "no match",
+		    ...(n ? { nsec: n } : {}), ...(check ? { check } : {}),
+		    ok: n !== undefined && (test === undefined || test(n)) });
+		return n;
+	};
+	const cover = (role: Step["role"], name: Name) => {
+		const n = nsecs.find((x) => nsecCovers(x, name));
+		steps.push({ role, name, relation: n ? "covers" : "not covered",
+		    ...(n ? { nsec: n } : {}), ok: n !== undefined });
+		return n;
+	};
 	if (kind === "nods") {
-		if (match === undefined)
-			return { ok: false, why: "no NSEC at the delegation" };
-		if (!match.types.has(TYPE_NS) || match.types.has(TYPE_DS) ||
-		    match.types.has(TYPE_SOA))
-			return { ok: false, why: "the NSEC at the delegation " +
-			    "does not show NS without DS and SOA" };
-		return { ok: true, how: "NSEC at the delegation" };
+		const m = match("delegation", qname, "NS without DS or SOA",
+		    (n) => unsignedCut(n.types));
+		if (m === undefined)
+			return fail("no NSEC at the delegation");
+		if (!unsignedCut(m.types))
+			return fail("the NSEC at the delegation does not show NS " +
+			    "without DS and SOA");
+		return { ok: true, how: "NSEC at the delegation", steps };
 	}
-	if (kind === "nodata") {
-		if (match !== undefined) {
-			if (match.types.has(qtype) || match.types.has(TYPE_CNAME))
-				return { ok: false, why: "the NSEC for the name " +
-				    "lists the type asked for, or CNAME" };
-			return { ok: true, how: "NSEC for the name" };
-		}
-		/* Wildcard NODATA: RFC 4035 section 3.1.3.4. */
-		const cover = nsecs.find((n) => nsecCovers(n, qname));
-		if (cover === undefined)
-			return { ok: false, why: "no NSEC matches or covers " +
-			    "the name" };
-		const ce = closestEncloser(cover, qname);
-		const wc = [Uint8Array.of(0x2a), ...ce];
-		const w = nsecs.find((n) => sameName(n.owner, wc));
-		if (w === undefined || w.types.has(qtype) ||
-		    w.types.has(TYPE_CNAME))
-			return { ok: false, why: "no wildcard NSEC shows the " +
-			    "type is absent" };
-		return { ok: true, how: "NSEC for the wildcard" };
+	if (kind === "nodata" && nsecs.some((x) => sameName(x.owner, qname))) {
+		const m = match("qname", qname, "neither the type asked for " +
+		    "nor CNAME", (n) => noType(n.types, qtype)) as NSEC;
+		if (!noType(m.types, qtype))
+			return fail("the NSEC for the name lists the type asked " +
+			    "for, or CNAME");
+		return { ok: true, how: "NSEC for the name", steps };
 	}
-	const cover = nsecs.find((n) => nsecCovers(n, qname));
-	if (cover === undefined)
-		return { ok: false, why: "no NSEC covers the name" };
-	const ce = closestEncloser(cover, qname);
+	const c = cover("qname", qname);
+	if (c === undefined)
+		return fail(kind === "nodata" ? "no NSEC matches or covers " +
+		    "the name" : "no NSEC covers the name");
+	const ce = closestEncloser(c, qname);
 	if (!isSubdomain(ce, zone))
-		return { ok: false, why: "the closest encloser is outside " +
-		    "the zone" };
-	const wc = [Uint8Array.of(0x2a), ...ce];
-	if (nsecs.some((n) => sameName(n.owner, wc)))
-		return { ok: false, why: "a wildcard exists at the closest " +
-		    "encloser" };
-	if (!nsecs.some((n) => nsecCovers(n, wc)))
-		return { ok: false, why: "no NSEC covers the wildcard at " +
-		    "the closest encloser" };
-	return { ok: true, how: "NSEC covering the name and the wildcard" };
+		return fail("the closest encloser is outside the zone");
+	const wc = [WILD, ...ce];
+	if (kind === "nodata") {
+		/* Wildcard NODATA: RFC 4035 section 3.1.3.4. */
+		const w = match("wildcard", wc, "neither the type asked for " +
+		    "nor CNAME", (n) => noType(n.types, qtype));
+		if (w === undefined || !noType(w.types, qtype))
+			return fail("no wildcard NSEC shows the type is absent");
+		return { ok: true, how: "NSEC for the wildcard", steps };
+	}
+	if (nsecs.some((n) => sameName(n.owner, wc))) {
+		match("wildcard", wc);
+		steps[steps.length - 1].ok = false;
+		return fail("a wildcard exists at the closest encloser");
+	}
+	if (cover("wildcard", wc) === undefined)
+		return fail("no NSEC covers the wildcard at the closest " +
+		    "encloser");
+	return { ok: true, how: "NSEC covering the name and the wildcard",
+	    steps };
 }
 
 /* The longest ancestor of qname shared with the NSEC's owner or next. */
@@ -579,77 +642,188 @@ function closestEncloser(n: NSEC, qname: Name): Name {
 }
 
 /*
- * The same with NSEC3 (RFC 5155 section 8). Hashing is asynchronous,
- * and the records must all share one set of parameters.
+ * The same with NSEC3, following RFC 5155 section 8 with errata 3441.
+ * kind "wildcard" is a positive answer expanded from a wildcard whose
+ * RRSIG has labels labels (section 8.8). The records must all be
+ * validly signed by zone; those the RFC says to ignore are left out
+ * and listed.
  */
 export async function proveNSEC3(nsec3s: NSEC3[], zone: Name,
-    qname: Name, qtype: number, kind: "nxdomain" | "nodata" | "nods"):
+    qname: Name, qtype: number, kind: DenialKind, labels = 0):
     Promise<Denial> {
-	const set = nsec3s.filter((n) => n.algorithm === 1);
+	const steps: Step[] = [];
+	const ignored: string[] = [];
+	const set: NSEC3[] = [];
+	for (const n of nsec3s) {
+		const h = base32hex(n.hash);
+		if (n.algorithm !== 1)
+			ignored.push(`${h}: hash algorithm ${n.algorithm} is ` +
+			    `unknown (RFC 5155 section 8.1)`);
+		else if (n.flags > 1)
+			ignored.push(`${h}: flags ${n.flags} are neither 0 nor 1 ` +
+			    `(RFC 5155 section 8.2)`);
+		else if (n.owner.length !== zone.length + 1 ||
+		    !isSubdomain(n.owner, zone))
+			ignored.push(`${h}: the owner is not directly below the ` +
+			    `zone apex (RFC 5155 section 3)`);
+		else if (!set.some((x) => cmpBytes(x.hash, n.hash) === 0))
+			set.push(n);
+	}
+	const extra = ignored.length > 0 ? { ignored } : {};
 	if (set.length === 0)
-		return { ok: false, why: "no NSEC3 records with hash " +
-		    "algorithm 1" };
+		return { ok: false, why: "no NSEC3 records that a validator " +
+		    "may use", steps, ...extra };
 	const { salt, iterations } = set[0];
+	const params = { iterations, salt };
+	const fail = (why: string): Denial => ({ ok: false, why, steps,
+	    params, ...extra });
+	const good = (how: string, optOut = false): Denial => ({ ok: true,
+	    how, ...(optOut ? { optOut } : {}), steps, params, ...extra });
 	if (set.some((n) => n.iterations !== iterations ||
 	    cmpBytes(n.salt, salt) !== 0))
-		return { ok: false, why: "NSEC3 records with different " +
-		    "parameters" };
+		return fail("the NSEC3 records have different parameters " +
+		    "(RFC 5155 section 8.2)");
 	if (iterations > MAX_NSEC3_ITERATIONS)
-		return { ok: false, why: `${iterations} NSEC3 iterations ` +
-		    `is more than this tool will compute` };
+		return fail(`${iterations} NSEC3 iterations is more than ` +
+		    `this tool will compute`);
 	const hash = (n: Name) => nsec3Hash(n, salt, iterations);
+	const find = async (name: Name, covers: boolean) => {
+		const h = await hash(name);
+		return { h, n: set.find((x) => covers ? nsec3Covers(x, h) :
+		    nsec3Matches(x, h)) };
+	};
+	const match = async (role: Step["role"], name: Name, check?: string,
+	    test?: (n: NSEC3) => boolean) => {
+		const { h, n } = await find(name, false);
+		steps.push({ role, name, hash: h, relation: n ? "matches" :
+		    "no match", ...(n ? { nsec3: n } : {}),
+		    ...(check ? { check } : {}),
+		    ok: n !== undefined && (test === undefined || test(n)) });
+		return n;
+	};
+	const cover = async (role: Step["role"], name: Name) => {
+		const { h, n } = await find(name, true);
+		steps.push({ role, name, hash: h, relation: n ? "covers" :
+		    "not covered", ...(n ? { nsec3: n } : {}),
+		    ok: n !== undefined });
+		return n;
+	};
+
+	if (kind === "wildcard") {
+		/* Section 8.8: the next closer name must be covered. */
+		const nc = qname.slice(qname.length - labels - 1);
+		const c = await cover("next closer", nc);
+		if (c === undefined)
+			return fail("no NSEC3 covers the next closer name, so the " +
+			    "name itself might exist");
+		return good("NSEC3 covering the next closer name",
+		    (c.flags & 1) === 1);
+	}
 
 	const h = await hash(qname);
-	const match = set.find((n) => nsec3Matches(n, h));
-	if (kind === "nodata" && match !== undefined) {
-		if (match.types.has(qtype) || match.types.has(TYPE_CNAME))
-			return { ok: false, why: "the NSEC3 for the name " +
-			    "lists the type asked for, or CNAME" };
-		return { ok: true, how: "NSEC3 for the name" };
-	}
-	if (kind === "nods" && match !== undefined) {
-		if (!match.types.has(TYPE_NS) || match.types.has(TYPE_DS) ||
-		    match.types.has(TYPE_SOA))
-			return { ok: false, why: "the NSEC3 at the delegation " +
-			    "does not show NS without DS and SOA" };
-		return { ok: true, how: "NSEC3 at the delegation" };
+	const exact = set.find((n) => nsec3Matches(n, h));
+	if (exact !== undefined) {
+		if (kind === "nxdomain") {
+			await match("qname", qname);
+			steps[steps.length - 1].ok = false;
+			return fail("an NSEC3 matches the name, so it exists");
+		}
+		if (kind === "nods") {
+			/* Section 8.9. */
+			const m = await match("delegation", qname,
+			    "NS without DS or SOA", (n) => unsignedCut(n.types)) as
+			    NSEC3;
+			if (!unsignedCut(m.types))
+				return fail("the NSEC3 at the delegation does not " +
+				    "show NS without DS and SOA");
+			return good("NSEC3 matching the delegation");
+		}
+		/* Sections 8.5 and 8.6: neither qtype nor CNAME. */
+		const m = await match("qname", qname, "neither the type asked " +
+		    "for nor CNAME", (n) => noType(n.types, qtype)) as NSEC3;
+		if (!noType(m.types, qtype))
+			return fail("the NSEC3 for the name lists the type asked " +
+			    "for, or CNAME");
+		return good("NSEC3 matching the name");
 	}
 
-	/* The closest encloser proof, RFC 5155 section 8.3. */
-	let ce: Name | null = null, nextCloser: Name | null = null;
+	/*
+	 * Section 8.3, the closest (provable) encloser proof: the longest
+	 * ancestor with a matching NSEC3, and an NSEC3 covering the name
+	 * one label longer, the next closer name.
+	 */
+	let ce: Name | null = null, nc: Name | null = null;
 	for (let i = 1; i <= qname.length - zone.length; i++) {
 		const cand = qname.slice(i);
 		const hc = await hash(cand);
 		if (set.some((n) => nsec3Matches(n, hc))) {
 			ce = cand;
-			nextCloser = qname.slice(i - 1);
+			nc = qname.slice(i - 1);
 			break;
 		}
 	}
-	if (ce === null || nextCloser === null)
-		return { ok: false, why: "no closest encloser proof" };
-	const hn = await hash(nextCloser);
-	const cover = set.find((n) => nsec3Covers(n, hn));
-	if (cover === undefined)
-		return { ok: false, why: "no NSEC3 covers the next closer name" };
+	if (ce === null || nc === null) {
+		steps.push({ role: "closest encloser", name: zone,
+		    relation: "no match", ok: false });
+		return fail("no NSEC3 matches the name or any of its " +
+		    "ancestors in the zone, so there is no closest encloser");
+	}
+	/* The NSEC3 must be from the zone above any cut: section 8.3. */
+	const e = await match("closest encloser", ce, "no DNAME, and no NS " +
+	    "unless SOA", (n) => !n.types.has(TYPE_DNAME) &&
+	    (!n.types.has(TYPE_NS) || n.types.has(TYPE_SOA))) as NSEC3;
+	if (e.types.has(TYPE_DNAME))
+		return fail("the NSEC3 for the closest encloser has DNAME, so " +
+		    "names below it are not proven absent here");
+	if (e.types.has(TYPE_NS) && !e.types.has(TYPE_SOA))
+		return fail("the NSEC3 for the closest encloser is a " +
+		    "delegation, so names below it belong to the child zone");
+	const c = await cover("next closer", nc);
+	if (c === undefined)
+		return fail("no NSEC3 covers the next closer name");
+	const optOut = (c.flags & 1) === 1;
 	if (kind === "nods") {
-		if ((cover.flags & 1) === 0)
-			return { ok: false, why: "the NSEC3 covering the " +
-			    "delegation does not have opt-out set" };
-		return { ok: true, how: "NSEC3 opt-out", optOut: true };
+		/* Section 8.9: the covering NSEC3 must be opt-out. */
+		steps[steps.length - 1].check = "opt-out set";
+		if (!optOut) {
+			steps[steps.length - 1].ok = false;
+			return fail("the NSEC3 covering the next closer name does " +
+			    "not have opt-out set, so it proves there is no " +
+			    "delegation at all");
+		}
+		return good("closest provable encloser proof, opt-out", true);
 	}
-	const hw = await hash([Uint8Array.of(0x2a), ...ce]);
-	if (kind === "nxdomain") {
-		if (!set.some((n) => nsec3Covers(n, hw)))
-			return { ok: false, why: "no NSEC3 covers the wildcard " +
-			    "at the closest encloser" };
-		return { ok: true, how: "NSEC3 closest encloser proof" };
+	/* Erratum 3441: NODATA for a name under an opt-out span. */
+	if (kind === "nodata" && optOut)
+		return good("closest provable encloser proof, opt-out " +
+		    "(RFC 5155 erratum 3441)", true);
+	const wc = [WILD, ...ce];
+	if (kind === "nodata") {
+		/* Section 8.7: wildcard NODATA. */
+		const w = await match("wildcard", wc, "neither the type asked " +
+		    "for nor CNAME", (n) => noType(n.types, qtype));
+		if (w === undefined)
+			return fail("no NSEC3 matches the name or the wildcard at " +
+			    "the closest encloser");
+		if (!noType(w.types, qtype))
+			return fail("the NSEC3 for the wildcard lists the type " +
+			    "asked for, or CNAME");
+		return good("closest encloser proof and NSEC3 matching the " +
+		    "wildcard");
 	}
-	/* NODATA for a wildcard, RFC 5155 section 8.7. */
-	const w = set.find((n) => nsec3Matches(n, hw));
-	if (w === undefined || w.types.has(qtype) || w.types.has(TYPE_CNAME))
-		return { ok: false, why: "no NSEC3 shows the type is absent" };
-	return { ok: true, how: "NSEC3 for the wildcard" };
+	/* Section 8.4: NXDOMAIN also needs the wildcard covered. */
+	const { n: wm } = await find(wc, false);
+	if (wm !== undefined) {
+		await match("wildcard", wc);
+		steps[steps.length - 1].ok = false;
+		return fail("an NSEC3 matches the wildcard at the closest " +
+		    "encloser, so the answer should have come from it");
+	}
+	if (await cover("wildcard", wc) === undefined)
+		return fail("no NSEC3 covers the wildcard at the closest " +
+		    "encloser");
+	return good("closest encloser proof and NSEC3 covering the wildcard",
+	    optOut);
 }
 
 /*
@@ -658,20 +832,20 @@ export async function proveNSEC3(nsec3s: NSEC3[], zone: Name,
  * 4035 section 5.3.4 and RFC 5155 section 8.8.
  */
 export async function proveWildcard(nsecs: NSEC[], nsec3s: NSEC3[],
-    qname: Name, labels: number): Promise<Denial> {
-	if (nsecs.some((n) => nsecCovers(n, qname)))
-		return { ok: true, how: "NSEC covering the name" };
-	if (nsec3s.length > 0) {
-		const { salt, iterations } = nsec3s[0];
-		if (iterations > MAX_NSEC3_ITERATIONS)
-			return { ok: false, why: "too many NSEC3 iterations" };
-		const nc = qname.slice(qname.length - labels - 1);
-		const h = await nsec3Hash(nc, salt, iterations);
-		if (nsec3s.some((n) => nsec3Covers(n, h)))
-			return { ok: true, how: "NSEC3 covering the next " +
-			    "closer name" };
+    zone: Name, qname: Name, labels: number): Promise<Denial> {
+	if (nsecs.length > 0) {
+		const n = nsecs.find((x) => nsecCovers(x, qname));
+		const steps: Step[] = [{ role: "qname", name: qname,
+		    relation: n ? "covers" : "not covered",
+		    ...(n ? { nsec: n } : {}), ok: n !== undefined }];
+		return n ? { ok: true, how: "NSEC covering the name", steps } :
+		    { ok: false, why: "no NSEC covers the name, so it might " +
+		    "exist", steps };
 	}
-	return { ok: false, why: "no proof that the name does not exist" };
+	if (nsec3s.length > 0)
+		return proveNSEC3(nsec3s, zone, qname, 0, "wildcard", labels);
+	return { ok: false, why: "no proof that the name does not exist",
+	    steps: [] };
 }
 
 export { base32hex };

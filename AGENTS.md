@@ -65,6 +65,11 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   field. Where dig and dnspython differ, the test says which one we
   follow.
 
+- Workers' WebCrypto is BoringSSL's and has no Ed448, though Node.js
+  has it, so the tests pass where production cannot check. An
+  algorithm the runtime cannot check makes a zone indeterminate with a
+  notice, never an error; the tests stub Ed448 out to hold it to that.
+
 - `dns_audit` takes its algorithm and digest policy from the IANA
   registries alone (decision 0005). Where they fall short of an RFC,
   the registry needs fixing, not the code.

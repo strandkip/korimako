@@ -66,7 +66,11 @@ TCP, and compares the referrals with the child apex, the servers with
 each other, and the answers for the name. It validates DNSSEC itself,
 from the root trust anchors, and judges algorithms and digests by the
 IANA registries of RFC 9904. The result is a list of findings, each
-pointing at the raw responses that show it.
+pointing at the raw responses that show it, and each denial of
+existence spelt out step by step: for NSEC3, the closest encloser, the
+next closer name and the wildcard, each with its hash and the record
+that matches or covers it, and whether the proof holds, holds only
+through opt-out, or fails.
 
 | Argument        | Default | Meaning |
 |-----------------|---------|---------|
