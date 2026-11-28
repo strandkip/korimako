@@ -90,8 +90,9 @@ export async function genKey(alg: number, flags = 257): Promise<Key> {
 		priv = k.privateKey;
 		pub = new Uint8Array(await crypto.subtle.exportKey("raw",
 		    k.publicKey) as ArrayBuffer).subarray(1);
-	} else if (alg === 15) {
-		const k = await crypto.subtle.generateKey({ name: "Ed25519" },
+	} else if (alg === 15 || alg === 16) {
+		const k = await crypto.subtle.generateKey({ name: alg === 15 ?
+		    "Ed25519" : "Ed448" },
 		    true, ["sign", "verify"]) as CryptoKeyPair;
 		priv = k.privateKey;
 		pub = new Uint8Array(await crypto.subtle.exportKey("raw",
@@ -118,6 +119,8 @@ function signParams(alg: number): SubtleCryptoSignAlgorithm {
 		return { name: "ECDSA", hash: "SHA-256" };
 	if (alg === 15)
 		return { name: "Ed25519" };
+	if (alg === 16)
+		return { name: "Ed448" };
 	return { name: "RSASSA-PKCS1-v1_5" };
 }
 

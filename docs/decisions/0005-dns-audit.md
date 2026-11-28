@@ -54,6 +54,27 @@ one after it:
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
 
+## Denial proofs
+
+Every NSEC and NSEC3 proof the audit relies on is listed in its own
+section, step by step, so that a broken one can be read rather than
+reconstructed: for NSEC3 the closest encloser, the next closer name
+and the wildcard at the closest encloser, each with its hash, the
+record that matches or covers it, and what that record must show.
+Identical proofs from different servers are listed once.
+
+The checks are those of RFC 5155 section 8, with erratum 3441 for
+NODATA below an opt-out span. NSEC3 records with an unknown hash
+algorithm, flags other than 0 or 1, or an owner not directly below the
+apex are ignored and named. A closest encloser whose NSEC3 shows DNAME,
+or NS without SOA, proves nothing below it. A proof that rests on an
+opt-out NSEC3 covering the next closer name holds, but the answer is
+insecure, not secure, as RFC 5155 section 9.2 says.
+
+Non-zero iterations (RFC 9276 MUST) and a salt (SHOULD NOT) are
+separate warnings. Opt-out is a notice, and NSEC never draws a
+finding.
+
 ## Future work
 
 Compare the checks with those of DNSViz and Zonemaster.

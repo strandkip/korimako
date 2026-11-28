@@ -24,11 +24,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AUDITS_PER_HOUR, type Env, handleRequest } from "../src/app.ts";
-import { type AuditResult, runAudit } from "../src/audit.ts";
+import { type AuditResult, auditText, runAudit } from "../src/audit.ts";
 import {
-	type Key, type Server, T, type ZoneSpec, Zone, dsFor, genKey, rd,
-	world,
+	type Key, type Server, T, type ZoneSpec, Zone, dsFor, encodeResponse,
+	genKey, rd, world,
 } from "./world.ts";
+import { typeName } from "../src/constants.ts";
+import { type Record, decodeMessage } from "../src/wire.ts";
 
 interface Opts {
 	/* The servers of test. also serve example.test. */
@@ -48,7 +50,7 @@ interface Opts {
 const keys = {
 	root: await genKey(13), test: await genKey(13),
 	example: await genKey(13), other: await genKey(13),
-	rsa1: await genKey(5), ed: await genKey(15),
+	rsa1: await genKey(5), ed: await genKey(15), ed448: await genKey(16),
 };
 
 async function build(o: Opts = {}) {
@@ -284,7 +286,64 @@ test("NSEC3 with iterations and salt draws the RFC 9276 warning", async () => {
 	const r = await audit({ exampleKeys: null, testNsec3: { iterations: 5,
 	    salt: [0xab, 0xcd] } });
 	assert.equal(r.summary.validation, "insecure");
-	assert.ok(codes(r).includes("nsec3-parameters"));
+	assert.ok(codes(r).includes("nsec3-iterations") &&
+	    codes(r).includes("nsec3-salt"));
+});
+
+/* Drop the index'th RRset of a type from the authority section. */
+function dropAuthority(type: number, index: number) {
+	return (b: Uint8Array): Uint8Array => {
+		const m = decodeMessage(b);
+		const owners = [...new Set(m.authority.filter((x) => x.type ===
+		    type).map((x) => x.name.toLowerCase()))];
+		const gone = owners[index];
+		const rr = (x: Record) => ({ name: x.name, type: x.type,
+		    ttl: x.ttl, rdata: x.wire as Uint8Array });
+		const keep = m.authority.filter((x) => !(x.name.toLowerCase() ===
+		    gone && (x.type === type || (x.type === T.RRSIG &&
+		    x.rdata.startsWith(typeName(type) + " ")))));
+		return encodeResponse({ id: m.header.id, name: m.question[0].name,
+		    type: m.question[0].type }, { aa: m.header.aa, rcode: m.rcode,
+		    answer: m.answer.map(rr), authority: keep.map(rr), d: true });
+	};
+}
+
+test("NXDOMAIN with NSEC3 is secure, and the proof is spelt out", async () => {
+	const r = await audit({ example: { nsec3: { iterations: 0,
+	    salt: [] } } }, { name: "nope.example.test" });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+	const p = r.proofs.find((x) => x.zone === "example.test." &&
+	    x.claim === "nxdomain");
+	assert.ok(p, JSON.stringify(r.proofs, null, 1));
+	assert.equal(p.result, "holds");
+	assert.equal(p.method, "NSEC3");
+	assert.deepEqual(p.steps.map((s) => [s.role, s.name, s.relation]), [
+		["closest encloser", "example.test.", "matches"],
+		["next closer", "nope.example.test.", "covers"],
+		["wildcard", "*.example.test.", "covers"],
+	]);
+	assert.equal(p.responses.length, 2);
+	assert.match(auditText(r), /;; PROOFS\nexample\.test\.: nope\.example\.test\. does not exist; NSEC3, SHA-1, 0 iterations, salt -; holds/);
+});
+
+test("NXDOMAIN under NSEC3 opt-out holds but is not authenticated", async () => {
+	const r = await audit({ example: { nsec3: { iterations: 0, salt: [],
+	    optOut: true } } }, { name: "nope.example.test" });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "insecure");
+	assert.ok(r.findings.some((f) => f.code === "nsec3-opt-out-answer"));
+	assert.ok(r.proofs.some((x) => x.claim === "nxdomain" &&
+	    x.result === "holds, opt-out"));
+});
+
+test("an NSEC3 proof that does not hold is shown failing", async () => {
+	const r = await audit({ example: { nsec3: { iterations: 0,
+	    salt: [] } }, exampleServers: { "192.0.2.21": {
+	    mangle: dropAuthority(T.NSEC3, 1) } } }, { name: "nope.example.test" });
+	assert.ok(codes(r).includes("denial-invalid"));
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(r.proofs.some((x) => x.result === "fails"));
 });
 
 test("NXDOMAIN with an NSEC proof is secure", async () => {
@@ -313,6 +372,33 @@ test("Ed25519 validates", async () => {
 	const r = await audit({ exampleKeys: [keys.ed] });
 	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
 	assert.equal(r.summary.validation, "secure");
+});
+
+test("Ed448 validates where WebCrypto has it", async () => {
+	const r = await audit({ exampleKeys: [keys.ed448] });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("Ed448 without WebCrypto support, as in Workers, is no error", async () => {
+	const imp = crypto.subtle.importKey;
+	crypto.subtle.importKey = function (this: SubtleCrypto,
+	    ...a: Parameters<SubtleCrypto["importKey"]>) {
+		if ((a[2] as { name?: string }).name === "Ed448")
+			return Promise.reject(new DOMException("Ed448",
+			    "NotSupportedError"));
+		return imp.apply(this, a);
+	} as SubtleCrypto["importKey"];
+	try {
+		const r = await audit({ exampleKeys: [keys.ed448] });
+		assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null,
+		    1));
+		assert.ok(r.findings.some((f) => f.code ===
+		    "unsupported-by-tool"));
+		assert.equal(r.summary.validation, "indeterminate");
+	} finally {
+		crypto.subtle.importKey = imp;
+	}
 });
 
 test("a SHA-1 DS draws the registry's MUST NOT for delegation", async () => {

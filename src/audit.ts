@@ -30,8 +30,9 @@
 
 import { className, rcodeName, typeName, typeNumber } from "./constants.ts";
 import {
-	type DNSKEY, type DS, type Denial, KeyCache, type NSEC, type NSEC3,
-	type Name, type RRSIG, algorithmKnown, digestSupported,
+	type DNSKEY, type DS, type Denial, type DenialKind, KeyCache,
+	type NSEC, type NSEC3, type Name, type RRSIG, type Step,
+	algorithmKnown, base32hex, digestSupported,
 	dsMatches, isSubdomain, lowerName, ownerOf, parseDNSKEY, parseDS,
 	parseNSEC, parseNSEC3, parseRRSIG, proveNSEC, proveNSEC3,
 	proveWildcard, rsaBits, sameName, serialCompare, sigWindow,
@@ -318,6 +319,8 @@ class Audit {
 	readonly responses = new Map<string, string>();
 	readonly responseList: [string, unknown][] = [];
 	readonly findings = new Map<string, Finding>();
+	readonly proofs: { zone: Zone; qname: Name; qtype: number;
+	    kind: DenialKind; rec: Rec; d: Denial }[] = [];
 	readonly zones: Zone[] = [];
 	final: Zone | null = null;
 	stopped: string | null = null;
@@ -1442,7 +1445,7 @@ class Audit {
 			    x.ttl > (good as RRSIG).originalTtl))
 				this.find("ttl-exceeds-original", "warning", z, `${what} ` +
 				    `has a TTL above the RRSIG's original TTL`, [r],
-				    "RFC 4035 section 5.3.3");
+				    "RFC 4034 section 3.1.4; RFC 4035 section 5.3.3");
 			const missing = [...z.algorithms].filter((a) => !algs.has(a) &&
 			    !mine.some((x) => x.sig.algorithm === a));
 			if (missing.length > 0)
@@ -1503,13 +1506,16 @@ class Audit {
 				    !ds.some((y) => sameDS(y, d)))
 					ds.push(d);
 			}
-			if (rrs.length === 0 && denied?.ok !== true) {
+			if (rrs.length === 0 && r.valid !== undefined) {
 				const d = (r.nsec ?? []).length > 0 ?
 				    proveNSEC(r.nsec ?? [], p.name, z.name, T.DS, "nods") :
 				    (r.nsec3 ?? []).length > 0 ? await proveNSEC3(r.nsec3 ??
 				    [], p.name, z.name, T.DS, "nods") : null;
-				if (d !== null)
-					denied = d;
+				if (d !== null) {
+					this.proof(p, z.name, T.DS, "nods", r, d);
+					if (denied?.ok !== true)
+						denied = d;
+				}
 			}
 		}
 		return { ds, seen, denied, recs };
@@ -1575,7 +1581,8 @@ class Audit {
 		const checkable = usable.filter((d) =>
 		    digestSupported(d.digestType) && algorithmKnown(d.algorithm));
 		const owner = z.name;
-		const results: { r: Rec; ok: boolean; why: string }[] = [];
+		const results: { r: Rec; ok: boolean; why: string;
+		    unchecked: boolean }[] = [];
 		let unsupported = checkable.length === 0;
 		for (const r of this.recsOf(z, "child", T.DNSKEY)) {
 			const m = r.msg as Message;
@@ -1591,6 +1598,7 @@ class Audit {
 					if (await dsMatches(owner, d, k) && !seps.includes(k))
 						seps.push(k);
 			let ok = false, why = "no DNSKEY matches a DS";
+			let unchecked = false;
 			for (const k of seps) {
 				if (k.protocol !== 3 || (k.flags & 0x0100) === 0) {
 					why = `key ${k.tag} is not a zone key`;
@@ -1618,14 +1626,14 @@ class Audit {
 					if (v === "valid")
 						ok = true;
 					else if (v === "unsupported")
-						unsupported = true;
+						unsupported = unchecked = true;
 					else
 						why = `the RRSIG by key ${k.tag} fails to verify`;
 				}
 				if (!ok && why === "no DNSKEY matches a DS")
 					why = `no valid RRSIG by key ${k.tag}`;
 			}
-			results.push({ r, ok, why });
+			results.push({ r, ok, why, unchecked });
 			if (ok)
 				for (const k of keys)
 					if ((k.flags & 0x0100) && k.protocol === 3 &&
@@ -1647,8 +1655,12 @@ class Audit {
 				    `${d.digestType} matches no DNSKEY at ${z.text}`,
 				    results.map((x) => x.r));
 		}
+		/*
+		 * A signature this runtime cannot check (Workers has no Ed448)
+		 * is not a failure of the zone's.
+		 */
 		for (const x of results)
-			if (!x.ok)
+			if (!x.ok && !x.unchecked)
 				this.find("dnskey-unsigned", "error", z, `the DNSKEY ` +
 				    `RRset does not validate from the DS: ${x.why}`, [x.r]);
 		if (results.some((x) => x.ok))
@@ -1713,7 +1725,9 @@ class Audit {
 						if (sig.labels < s.owner.length &&
 						    sameName(sig.signer, z.name)) {
 							d = await proveWildcard(r.nsec ?? [], r.nsec3 ??
-							    [], this.qname, sig.labels);
+							    [], z.name, this.qname, sig.labels);
+							this.proof(z, this.qname, this.qtype,
+							    "wildcard", r, d);
 							break;
 						}
 			} else {
@@ -1722,14 +1736,32 @@ class Audit {
 				    z.name, this.qname, this.qtype, kind) :
 				    await proveNSEC3(r.nsec3 ?? [], z.name, this.qname,
 				    this.qtype, kind);
+				this.proof(z, this.qname, this.qtype, kind, r, d);
 				r.state = d.ok ? "secure" : "bogus";
 			}
 			if (d !== null && !d.ok) {
 				r.state = "bogus";
 				this.find("denial-invalid", "error", z, `the denial ` +
 				    `proof does not hold: ${d.why}`, [r]);
+			} else if (d?.ok && d.optOut && r.state === "secure") {
+				/* RFC 5155 section 9.2: no AD on an opt-out proof. */
+				r.state = "insecure";
+				this.find("nsec3-opt-out-answer", "notice", z, `the ` +
+				    `proof rests on an opt-out NSEC3 covering the next ` +
+				    `closer name, which could hide an unsigned ` +
+				    `delegation, so the answer is not authenticated`,
+				    [r], "RFC 5155 section 9.2");
 			}
 		}
+	}
+
+	/* Keep a denial proof for the PROOFS section, and its complaints. */
+	proof(z: Zone, qname: Name, qtype: number, kind: DenialKind, r: Rec,
+	    d: Denial): void {
+		this.proofs.push({ zone: z, qname, qtype, kind, rec: r, d });
+		for (const why of d.ignored ?? [])
+			this.find("nsec3-ignored", "warning", z, `an NSEC3 record ` +
+			    `that validators must ignore: ${why}`, [r]);
 	}
 
 	/* ---- The registry ---- */
@@ -1793,14 +1825,26 @@ class Audit {
 				this.find("rsa-key-size", "notice", z, `RSA modulus ` +
 				    `lengths: ${[...facts].join(", ")}`);
 		}
-		/* RFC 9276: NSEC3 iterations 0 and no salt. */
+		/*
+		 * RFC 9276 section 3.1: iterations MUST be 0, and there
+		 * SHOULD NOT be a salt. Section 3.2 lets validators treat
+		 * any iterations above 0 as insecure, or fail.
+		 */
 		for (const r of this.recs)
-			for (const n of r.nsec3 ?? [])
-				if (n.iterations > 0 || n.salt.length > 0)
-					this.find("nsec3-parameters", "warning", r.zone,
-					    `NSEC3 with ${n.iterations} iterations and ` +
-					    `${n.salt.length ? "a salt" : "no salt"}`, [r],
-					    "RFC 9276 section 3.1");
+			for (const n of r.nsec3 ?? []) {
+				if (n.iterations > 0)
+					this.find("nsec3-iterations", "warning", r.zone,
+					    `NSEC3 with ${n.iterations} additional ` +
+					    `iterations, where RFC 9276 says 0 MUST be used; ` +
+					    `validators may treat the zone's denials as ` +
+					    `insecure, or fail them`, [r],
+					    "RFC 9276 sections 3.1 and 3.2");
+				if (n.salt.length > 0)
+					this.find("nsec3-salt", "warning", r.zone,
+					    `NSEC3 with salt ${hex(n.salt).toUpperCase()}, ` +
+					    `where RFC 9276 says operators SHOULD NOT use ` +
+					    `one`, [r], "RFC 9276 section 3.1");
+			}
 		for (const r of this.recs)
 			for (const n of r.nsec3 ?? [])
 				if (n.flags & 1)
@@ -1845,6 +1889,7 @@ class Audit {
 			summary: { validation, errors: count("error"),
 			    warnings: count("warning"), notices: count("notice") },
 			findings,
+			proofs: this.proofList(),
 			zones: this.zones.map((z) => ({
 				zone: z.text,
 				parent: z.parent?.text ?? null,
@@ -1882,11 +1927,100 @@ class Audit {
 		};
 	}
 
+	/*
+	 * Each distinct denial proof, step by step: what it is about, the
+	 * NSEC3 hash of each name, and the record that matches or covers
+	 * it. Servers that sent the same proof share one entry.
+	 */
+	proofList(): Proof[] {
+		const out = new Map<string, Proof>();
+		for (const p of this.proofs) {
+			const d = p.d;
+			const n3 = d.params !== undefined;
+			const e: Proof = {
+				zone: p.zone.text,
+				qname: nameText(p.qname),
+				qtype: typeName(p.qtype),
+				claim: p.kind,
+				method: n3 ? "NSEC3" : "NSEC",
+				...(d.params ? { parameters: { algorithm: 1,
+				    iterations: d.params.iterations,
+				    salt: d.params.salt.length ?
+				    hex(d.params.salt).toUpperCase() : "-" } } : {}),
+				result: !d.ok ? "fails" : d.optOut ? "holds, opt-out" :
+				    "holds",
+				...(d.ok ? { how: d.how } : { why: d.why }),
+				steps: d.steps.map((x) => stepJSON(x)),
+				...(d.ignored ? { ignored: d.ignored } : {}),
+				responses: [],
+			};
+			const k = JSON.stringify(e);
+			const f = out.get(k) ?? e;
+			if (!f.responses.includes(p.rec.id))
+				f.responses.push(p.rec.id);
+			out.set(k, f);
+		}
+		return [...out.values()];
+	}
+
 	zoneIndex(text: string): number {
 		const i = this.zones.findIndex((z) => z.text === text);
 		return i < 0 ? -1 : i;
 	}
 }
+
+export interface Proof {
+	zone: string;
+	qname: string;
+	qtype: string;
+	claim: DenialKind;
+	method: "NSEC" | "NSEC3";
+	parameters?: { algorithm: number; iterations: number; salt: string };
+	result: "holds" | "holds, opt-out" | "fails";
+	how?: string;
+	why?: string;
+	steps: { role: string; name: string; hash?: string; relation: string;
+	    record?: string; needs?: string; ok: boolean }[];
+	ignored?: string[];
+	responses: string[];
+}
+
+function typeList(types: Set<number>): string {
+	return [...types].sort((a, b) => a - b).map(typeName).join(" ");
+}
+
+/* The record a step rests on, in presentation format. */
+function stepJSON(x: Step): Proof["steps"][number] {
+	let record: string | undefined;
+	if (x.nsec3) {
+		const n = x.nsec3;
+		record = `${base32hex(n.hash)}.${nameText(n.owner.slice(1))
+		    .replace(/^\.$/, "")} NSEC3 ${n.algorithm} ${n.flags} ` +
+		    `${n.iterations} ${n.salt.length ? hex(n.salt)
+		    .toUpperCase() : "-"} ${base32hex(n.next)}` +
+		    (n.types.size ? ` ${typeList(n.types)}` : "") +
+		    (x.relation === "covers" && (n.flags & 1) ? " (opt-out)" : "");
+	} else if (x.nsec)
+		record = `${nameText(x.nsec.owner)} NSEC ` +
+		    `${nameText(x.nsec.next)}` + (x.nsec.types.size ?
+		    ` ${typeList(x.nsec.types)}` : "");
+	return {
+		role: x.role, name: nameText(x.name),
+		...(x.hash ? { hash: base32hex(x.hash) } : {}),
+		relation: x.relation,
+		...(record ? { record } : {}),
+		...(x.check ? { needs: x.check } : {}),
+		ok: x.ok,
+	};
+}
+
+const CLAIMS: { [k in DenialKind]: (q: string, t: string) => string } = {
+	nxdomain: (q) => `${q} does not exist`,
+	nodata: (q, t) => `${q} has no ${t}`,
+	nods: (q) => `${q} is an unsigned delegation, with no DS`,
+	wildcard: (q, t) => `${q} ${t} was expanded from a wildcard, and ` +
+	    `${q} itself does not exist`,
+};
 
 function sameDS(a: DS, b: DS): boolean {
 	return a.keyTag === b.keyTag && a.algorithm === b.algorithm &&
@@ -1905,6 +2039,7 @@ export interface AuditResult {
 	summary: { validation: State; errors: number; warnings: number;
 	    notices: number };
 	findings: Finding[];
+	proofs: Proof[];
 	zones: unknown[];
 	queries: { [k: string]: unknown }[];
 	responses: { [k: string]: unknown };
@@ -1994,6 +2129,26 @@ export function auditText(r: AuditResult): string {
 			    `${x.name} ${x.address}`).join(", ")}`);
 		if (f.evidence.length > 0)
 			out.push(`        evidence: ${f.evidence.join(" ")}`);
+	}
+	out.push("", ";; PROOFS");
+	if (r.proofs.length === 0)
+		out.push("; none");
+	for (const p of r.proofs) {
+		const par = p.parameters ? `, SHA-1, ${p.parameters.iterations} ` +
+		    `iterations, salt ${p.parameters.salt}` : "";
+		out.push(`${p.zone}: ${CLAIMS[p.claim](p.qname, p.qtype)}; ` +
+		    `${p.method}${par}; ${p.result === "fails" ?
+		    `fails: ${p.why}` : `${p.result}: ${p.how}`} ` +
+		    `[${p.responses.join(" ")}]`);
+		for (const x of p.steps) {
+			const what = x.record ? `${x.relation === "covers" ?
+			    "covered by" : "matched by"} ${x.record}` : x.relation;
+			out.push(`  ${x.ok ? "ok " : "NO "} ${x.role}: ${x.name}` +
+			    (x.hash ? ` (hash ${x.hash})` : "") + ` ${what}` +
+			    (x.needs ? `; needs ${x.needs}` : ""));
+		}
+		for (const i of p.ignored ?? [])
+			out.push(`  ignored ${i}`);
 	}
 	out.push("", ";; ZONES");
 	for (const z of r.zones as {
