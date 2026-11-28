@@ -1,0 +1,21 @@
+// korimako on Cloudflare Workers. See docs/setup.md for deploying it.
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "korimako",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-11-01",
+	"workers_dev": true,
+	"preview_urls": false,
+	"send_metrics": false,
+	// Nothing is logged: no Workers Logs, no Logpush, no tail consumers.
+	"observability": { "enabled": false },
+	// Per client address, 120 requests a minute. namespace_id is any
+	// number unique within the account.
+	"ratelimits": [
+		{
+			"name": "LIMITER",
+			"namespace_id": "1053",
+			"simple": { "limit": 120, "period": 60 }
+		}
+	]
+}
