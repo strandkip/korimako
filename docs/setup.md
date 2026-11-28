@@ -12,8 +12,10 @@ about fifteen minutes. Nothing here needs wrangler on your own machine.
 Every Cloudflare account has one subdomain of workers.dev, and each
 Worker is served under it as `<worker>.<subdomain>.workers.dev`. You do
 not need to find it before deploying: the deploy in step 5 prints
-korimako's full address. Cloudflare's dashboard moves this setting
-around; as of November 2026 it is not on a Worker's **Settings** page.
+korimako's full address. If the account already has a Worker, open
+it under **Compute**, **Workers & Pages**: its **Overview** tab lists
+its **Domains**, and the one under **workers.dev** ends in the
+subdomain. (As of November 2026 this is not on the **Settings** tab.)
 
 If the account has never had a subdomain, the first deploy fails and
 says so. Running `npx wrangler deploy` once by hand from a clone, after
