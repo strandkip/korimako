@@ -28,6 +28,15 @@ export class NetError extends Error {
 
 const MAX_MESSAGE = 65535;
 
+/*
+ * connect() refuses Cloudflare's own addresses, which include the name
+ * servers of every zone hosted on Cloudflare, and says only "Stream
+ * was cancelled" or similar.
+ */
+const HINT = "Workers cannot open TCP connections to Cloudflare's own " +
+    "addresses, which include Cloudflare-hosted name servers; ask " +
+    "through a resolver instead";
+
 async function doh(url: string, query: Uint8Array, timeoutMs: number):
     Promise<Uint8Array> {
 	let res: Response;
@@ -102,9 +111,9 @@ async function tcp(address: string, port: number, query: Uint8Array,
 	} catch (e) {
 		if (e instanceof NetError)
 			throw e;
-		const msg = e instanceof Error ? e.message : String(e);
-		throw new NetError(`TCP to ${where} failed: ` +
-		    msg.replace(/^jsg\.Error: /, ""));
+		const msg = (e instanceof Error ? e.message : String(e))
+		    .replace(/^jsg\.Error: /, "");
+		throw new NetError(`TCP to ${where} failed: ${msg}. ` + HINT);
 	} finally {
 		clearTimeout(timer);
 		work.catch(() => {});

@@ -74,7 +74,9 @@ export const TOOLS = [
 				server: { type: "string", description:
 				    "A name server to ask directly over TCP, by " +
 				    "IPv4 or IPv6 address or by name, like dig's " +
-				    "@server. Cloudflare's own addresses cannot " +
+				    "@server. Cloudflare's own addresses, " +
+				    "including the name servers of zones hosted " +
+				    "on Cloudflare (*.ns.cloudflare.com), cannot " +
 				    "be reached this way." },
 				port: { type: "integer", description:
 				    "The port for server: 53 (default), or from " +

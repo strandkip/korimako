@@ -38,7 +38,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   `test/fuzz.test.ts` holds it to that.
 - DoH queries use ID 0 (RFC 8484 section 4.1). TCP queries use a random
   ID and the response is checked against it.
-- A Worker cannot reach Cloudflare's own addresses over `connect()`, and
+- A Worker cannot reach Cloudflare's own addresses over `connect()`,
+  name servers of Cloudflare-hosted zones included, and
   cannot send UDP at all.
 - The tests run under plain Node.js with type stripping, so TypeScript
   must stay within erasable syntax: no enums, no namespaces, no

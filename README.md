@@ -47,8 +47,9 @@ Without `server`, the query goes as an RFC 8484 DoH POST in wire format
 to a public validating resolver, so AD in the answer is meaningful.
 With `server`, it goes straight to that server over TCP (RFC 7766),
 because a Worker cannot send UDP. A Worker also cannot open TCP to
-Cloudflare's own addresses, so `server: 1.1.1.1` will not work; use
-`resolver: cloudflare` instead.
+Cloudflare's own addresses, so neither `server: 1.1.1.1` nor any
+Cloudflare-hosted name server (`*.ns.cloudflare.com`) can be asked
+directly; use a resolver instead.
 
 Zone transfers are not supported.
 
