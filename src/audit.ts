@@ -1506,10 +1506,17 @@ class Audit {
 		return { ds, seen, denied, recs };
 	}
 
+	/* The trust anchors in force at now, by their validFrom and validUntil. */
+	liveAnchors(now: number): typeof TRUST_ANCHORS {
+		return this.anchors.filter((a) =>
+		    (a.validFrom === undefined || Date.parse(a.validFrom) <= now) &&
+		    (a.validUntil === undefined || Date.parse(a.validUntil) > now));
+	}
+
 	async validateZone(z: Zone, now: number): Promise<void> {
 		let ds: DS[];
 		if (z.parent === null)
-			ds = this.anchors.map((a) => ({ keyTag: a.keyTag,
+			ds = this.liveAnchors(now).map((a) => ({ keyTag: a.keyTag,
 			    algorithm: a.algorithm, digestType: a.digestType,
 			    digest: Uint8Array.from(a.digest.match(/../g) as string[],
 			    (h) => parseInt(h, 16)) }));
@@ -1824,7 +1831,8 @@ class Audit {
 			policy: { dns_sec_alg_numbers: ALGORITHMS_UPDATED,
 			    ds_rr_types: DIGESTS_UPDATED,
 			    root_hints: ROOT_HINTS_VERSION,
-			    trust_anchors: this.anchors.map((a) => a.keyTag) },
+			    trust_anchors: this.liveAnchors(this.t.now()).map((a) =>
+			    a.keyTag) },
 			summary: { validation, errors: count("error"),
 			    warnings: count("warning"), notices: count("notice") },
 			findings,

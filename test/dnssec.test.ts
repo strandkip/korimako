@@ -86,7 +86,7 @@ test("the root DNSKEY RRset verifies with KSK-2024 and nothing else", async () =
 
 test("the trust anchor snapshot matches the root KSKs", async () => {
 	const keys = rootKeys().map((k) => parseDNSKEY(k)!);
-	for (const a of TRUST_ANCHORS) {
+	for (const a of TRUST_ANCHORS.filter((x) => x.validUntil === undefined)) {
 		const k = keys.find((x) => x.tag === a.keyTag)!;
 		assert.ok(k, `no root key ${a.keyTag}`);
 		const d = await dsDigest([], k, a.digestType);

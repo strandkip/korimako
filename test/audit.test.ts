@@ -443,6 +443,17 @@ async function mcp(env: Env, body: unknown) {
 	    content: { text: string }[] } };
 }
 
+test("a trust anchor past its validUntil is not used", async () => {
+	const w = await build();
+	const anchors = w.opts.anchors.map((a) => ({ ...a,
+	    validUntil: "2019-01-11T00:00:00+00:00" }));
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, { ...w.opts, anchors });
+	assert.notEqual(r.summary.validation, "secure");
+	assert.deepEqual((r.policy as { trust_anchors: number[] })
+	    .trust_anchors, []);
+});
+
 const auditCall = (id: number, args: unknown = { name: "example.test",
     families: ["ipv4"], max_queries: 5 }) => ({ jsonrpc: "2.0", id,
     method: "tools/call", params: { name: "dns_audit", arguments: args } });
