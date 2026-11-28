@@ -7,28 +7,26 @@ the tests is deployed by GitHub Actions on its own.
 You need a Cloudflare account, admin rights on github.com/strandkip, and
 about fifteen minutes. Nothing here needs wrangler on your own machine.
 
-## 1. Choose the workers.dev subdomain
+## 1. Find the workers.dev subdomain, or don't
 
-Every Cloudflare account gets one subdomain of workers.dev, and each
-Worker is served under it as `<worker>.<subdomain>.workers.dev`.
+Every Cloudflare account has one subdomain of workers.dev, and each
+Worker is served under it as `<worker>.<subdomain>.workers.dev`. You do
+not need to find it before deploying: the deploy in step 5 prints
+korimako's full address. Cloudflare's dashboard moves this setting
+around; as of November 2026 it is not on a Worker's **Settings** page.
 
-1. Sign in at https://dash.cloudflare.com. If you belong to several
-   accounts, pick the one korimako should live in.
-2. In the left-hand menu, open **Compute (Workers)**, then **Workers &
-   Pages**. (Older layouts show **Workers & Pages** at the top level.)
-3. If this is the account's first visit, Cloudflare asks you to choose a
-   subdomain. Pick something short, such as `strandkip`. If it does not
-   ask, the current subdomain is shown on the right of the overview
-   page, under **Subdomain**, with a **Change** link.
-
-Make a note of the subdomain. korimako will be at
-`https://korimako.<subdomain>.workers.dev`.
+If the account has never had a subdomain, the first deploy fails and
+says so. Choosing one then is a matter of opening **Compute**, then
+**Workers & Pages**, and creating any Worker from **Create
+application**, which asks for one; delete that Worker afterwards.
 
 ## 2. Copy the account ID
 
-On the same **Workers & Pages** overview page, the right-hand column
-shows **Account ID**, with a copy button. Copy it somewhere for step 4.
-It is not secret, but it is not worth publishing either.
+Sign in at https://dash.cloudflare.com and open anything in the
+account. The address bar then reads
+`https://dash.cloudflare.com/<account-id>/...`: the 32 hexadecimal
+digits after the first slash are the account ID. Copy them for step 4.
+The ID is not secret, but it is not worth publishing either.
 
 ## 3. Create an API token for GitHub Actions
 
@@ -77,8 +75,8 @@ organisation's **Settings**, **Actions**, **General**.
    step. Near the end it prints the URL it deployed to.
 
 If **deploy** fails with an authentication error, check the two
-secrets. If it says the account has no workers.dev subdomain, go back
-to step 1. If it complains about the `ratelimits` binding, tell the
+secrets. If it says the account has no workers.dev subdomain, see
+step 1. If it complains about the `ratelimits` binding, tell the
 agent working on korimako, which can deploy without it for now.
 
 ## 6. Check that it answers
