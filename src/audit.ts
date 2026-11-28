@@ -1423,9 +1423,18 @@ class Audit {
 			if (bad > 0)
 				this.find("sig-invalid", "warning", z, `an RRSIG over ` +
 				    `${what} fails to verify, though another holds`, [r]);
+			/*
+			 * Warn when less than four days are left, or a quarter of
+			 * the signature's own validity if that is shorter, so that
+			 * signers with short-lived signatures (Cloudflare's last
+			 * about a day) are not warned about forever; and always
+			 * when the signature would expire within its original TTL.
+			 */
 			const left = sigWindow(good, now) as number;
-			if (left < Math.max(this.limits.expiringSeconds,
-			    good.originalTtl))
+			const life = (good.expiration - good.inception +
+			    0x100000000) % 0x100000000;
+			if (left < Math.max(Math.min(this.limits.expiringSeconds,
+			    life / 4), good.originalTtl))
 				this.find("sig-expiring", "warning", z, `the RRSIGs ` +
 				    `over ${what} expire within ` +
 				    `${Math.ceil(left / 3600)} hours`, [r]);
