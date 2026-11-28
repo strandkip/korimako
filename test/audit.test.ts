@@ -240,11 +240,24 @@ test("expired signatures are errors", async () => {
 
 test("signatures about to expire are warnings", async () => {
 	const now = Math.floor(Date.now() / 1000);
-	const r = await audit({ example: { inception: now - 86400,
+	const r = await audit({ example: { inception: now - 20 * 86400,
 	    expiration: now + 2 * 86400 } });
 	assert.equal(r.summary.validation, "secure");
 	assert.ok(codes(r).includes("sig-expiring"));
 	assert.ok(!codes(r).includes("sig-expired"));
+});
+
+test("short-lived signatures are judged by their own lifetime", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	/* As Cloudflare signs: valid for about 26 hours, 24 of them left. */
+	const fresh = await audit({ example: { inception: now - 2 * 3600,
+	    expiration: now + 24 * 3600 } });
+	assert.ok(!codes(fresh).includes("sig-expiring"),
+	    JSON.stringify(fresh.findings, null, 1));
+	/* Less than a quarter of 26 hours left. */
+	const stale = await audit({ example: { inception: now - 22 * 3600,
+	    expiration: now + 4 * 3600 } });
+	assert.ok(codes(stale).includes("sig-expiring"));
 });
 
 test("an unsigned child with an NSEC proof is insecure, and fine", async () => {

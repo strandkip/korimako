@@ -46,8 +46,11 @@ one after it:
 - Addresses of out-of-bailiwick name servers come from 1.1.1.1. That
   misses some failure modes, which is acceptable.
 - A parent and child NS set that differ are a warning, not an error.
-- A signature that expires within four days is a warning; one that
-  has expired is an error.
+- A signature is a warning when less than four days are left, or less
+  than a quarter of its own validity if that is shorter, or less than
+  its original TTL. One that has expired is an error. The quarter keeps
+  short-lived signatures, such as Cloudflare's, from being warned about
+  all the time.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
 
