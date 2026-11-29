@@ -9,8 +9,13 @@
 	"send_metrics": false,
 	// Nothing is logged: no Workers Logs, no Logpush, no tail consumers.
 	"observability": { "enabled": false },
+	// The front page's icon, favicons and fonts, served as static
+	// assets before the Worker runs. Anything not there, "/" included,
+	// goes to the Worker.
+	"assets": { "directory": "./public" },
 	// Per client address, 120 requests a minute. namespace_id is any
-	// number unique within the account.
+	// number unique within the account. These limits must agree with
+	// src/limits.ts, which the front page and error messages quote.
 	"ratelimits": [
 		{
 			"name": "LIMITER",

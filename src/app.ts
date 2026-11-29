@@ -16,7 +16,9 @@
 
 /* HTTP routing, rate limiting and the request body limit. */
 
+import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE } from "./limits.ts";
 import { VERSION, handleRpc } from "./mcp.ts";
+import { aboutHtml, aboutText, wantsHtml } from "./page.ts";
 import type { Transport } from "./query.ts";
 
 interface RateLimit {
@@ -34,27 +36,9 @@ export interface Env {
 	};
 }
 
-/* Audits for the whole service, per hour. */
-export const AUDITS_PER_HOUR = 500;
+export { AUDITS_PER_HOUR };
 
 const MAX_BODY = 65536;
-
-const ABOUT = `korimako ${VERSION}
-
-A remote MCP server that makes DNS queries for agents that cannot send
-DNS packets themselves. Add this URL, with /mcp on the end, to your MCP
-client as a remote server:
-
-    POST /mcp    MCP Streamable HTTP, stateless, no authentication
-
-It offers two tools: dns_query, which makes one query, and dns_audit,
-which audits a delegation chain from the root down. Both are rate
-limited per client address, and audits also for the whole service.
-Nothing about the queries is logged or kept.
-
-Source, licence and the AI-assistance disclosure:
-https://github.com/strandkip/korimako
-`;
 
 function json(body: unknown, status = 200, extra: HeadersInit = {}):
     Response {
@@ -77,9 +61,26 @@ export async function handleRequest(req: Request, env: Env,
 		if (req.method !== "GET" && req.method !== "HEAD")
 			return new Response("method not allowed\n", { status: 405,
 			    headers: { allow: "GET, HEAD" } });
-		return new Response(req.method === "HEAD" ? null : ABOUT, {
-			headers: { "content-type": "text/plain; charset=utf-8" },
-		});
+		/*
+		 * People with browsers get a page; programs get text. The
+		 * answer depends on Accept, so caches must keep both.
+		 */
+		const html = wantsHtml(req.headers.get("accept"));
+		const body = html ? aboutHtml(VERSION, url.host) :
+		    aboutText(VERSION);
+		const headers: Record<string, string> = {
+			"content-type": html ? "text/html; charset=utf-8" :
+			    "text/plain; charset=utf-8",
+			"vary": "Accept",
+			"cache-control": "public, max-age=300",
+		};
+		if (html)
+			headers["content-security-policy"] = "default-src 'none'; " +
+			    "img-src 'self'; style-src 'unsafe-inline'; " +
+			    "font-src 'self'; base-uri 'none'; form-action 'none'; " +
+			    "frame-ancestors 'none'";
+		return new Response(req.method === "HEAD" ? null : body,
+		    { headers });
 	}
 	if (url.pathname !== "/mcp")
 		return new Response("not found\n", { status: 404 });
@@ -122,8 +123,9 @@ export async function handleRequest(req: Request, env: Env,
 			return "only one dns_audit per request";
 		if (env.AUDIT_LIMITER &&
 		    !(await env.AUDIT_LIMITER.limit({ key })).success)
-			return "audit rate limit exceeded: 6 a minute per client " +
-			    "address; try again in a minute";
+			return "audit rate limit exceeded: " +
+			    `${AUDITS_PER_MINUTE} a minute per client address; ` +
+			    "try again in a minute";
 		if (env.AUDITS && !(await env.AUDITS.get(env.AUDITS.idFromName(
 		    "global")).admit(AUDITS_PER_HOUR)))
 			return `the service-wide limit of ${AUDITS_PER_HOUR} ` +
