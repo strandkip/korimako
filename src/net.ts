@@ -112,8 +112,9 @@ async function stream(address: string, port: number, query: Uint8Array,
 	} catch (e) {
 		if (e instanceof NetError)
 			throw e;
+		/* "Stream was cancelled." already ends in a full stop. */
 		const msg = (e instanceof Error ? e.message : String(e))
-		    .replace(/^jsg\.Error: /, "");
+		    .replace(/^jsg\.Error: /, "").replace(/\.$/, "");
 		throw new NetError(`${secure ? "TLS" : "TCP"} to ${where} ` +
 		    `failed: ${msg}. ` + HINT);
 	} finally {

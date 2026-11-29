@@ -29,7 +29,8 @@ import type { Transport } from "../src/query.ts";
 import { decodeMessage, parseName } from "../src/wire.ts";
 
 export const T = { A: 1, NS: 2, CNAME: 5, SOA: 6, TXT: 16, AAAA: 28,
-    DS: 43, RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, CDS: 59 };
+    DS: 43, RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, CDS: 59,
+    CDNSKEY: 60 };
 
 export interface RR { name: string; type: number; ttl: number;
     rdata: Uint8Array }
@@ -351,6 +352,8 @@ export interface Server {
 	    Uint8Array;
 	refuse?: boolean;
 	silent?: boolean;
+	/* Fail at once, as connect() does for addresses a Worker may not reach. */
+	cancel?: boolean;
 	nsid?: string;
 }
 
@@ -479,8 +482,14 @@ export function world(servers: { [address: string]: Server },
 			const q = parse(query);
 			sent.push({ how: "tcp", to: address, name: q.name,
 			    type: q.type });
-			clock += 3;
 			const s = servers[address];
+			if (s?.cancel) {
+				const e = new Error(`TCP to ${address}:53 failed: ` +
+				    "Stream was cancelled.");
+				e.name = "NetError";
+				throw e;
+			}
+			clock += 3;
 			if (s === undefined || s.silent) {
 				const e = new Error(`no answer from ${address}`);
 				e.name = "NetError";
