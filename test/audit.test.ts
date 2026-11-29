@@ -284,6 +284,8 @@ test("an unsigned child with an NSEC3 proof is insecure, and fine", async () => 
 	    salt: [] } });
 	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
 	assert.equal(r.summary.validation, "insecure");
+	const f = r.findings.find((x) => x.code === "nsec3-no-opt-out");
+	assert.equal(f?.zone, "test.", JSON.stringify(r.findings, null, 1));
 });
 
 test("NSEC3 opt-out proves an insecure delegation", async () => {
@@ -291,6 +293,7 @@ test("NSEC3 opt-out proves an insecure delegation", async () => {
 	    salt: [], optOut: true } });
 	assert.equal(r.summary.validation, "insecure");
 	assert.ok(r.findings.some((f) => f.code === "nsec3-opt-out"));
+	assert.ok(!r.findings.some((f) => f.code === "nsec3-no-opt-out"));
 });
 
 test("NSEC3 with iterations and salt draws the RFC 9276 warning", async () => {
@@ -591,6 +594,156 @@ test("below a Cloudflare-hosted parent, cuts come from the resolver", async () =
 	    JSON.stringify(r.findings, null, 1));
 });
 
+test("an address a Worker cannot reach, off Cloudflare, is a notice", async () => {
+	const r = await audit({ exampleServers: { "198.51.100.22":
+	    { cancel: true } } });
+	const f = r.findings.find((x) => x.code === "unreachable-from-vantage");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.match(f.message, /fails at once/);
+	assert.ok(!codes(r).includes("no-response"),
+	    JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+	const z = r.zones[2] as { servers: { addresses: { address: string;
+	    reach: string }[] }[] };
+	assert.ok(z.servers.some((s) => s.addresses.some((a) =>
+	    a.address === "198.51.100.22" &&
+	    a.reach === "unreachable-from-vantage")));
+});
+
+test("the E and F root servers are explained with care", async () => {
+	const w = await build();
+	w.servers["192.203.230.10"] = { zones: [], cancel: true };
+	const hints = [...w.opts.hints, { name: "e.root-servers.net.",
+	    addresses: ["192.203.230.10"] }];
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, { ...w.opts, hints });
+	const f = r.findings.find((x) => x.code === "unreachable-from-vantage");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.match(f.message, /Cloudflare provides additional infrastructure that supports the E and F root servers/);
+	assert.match(f.message, /E is run by NASA and F by ISC/);
+	assert.doesNotMatch(f.message, /Cloudflare (runs|operates)/);
+	assert.ok(!codes(r).includes("no-response"));
+});
+
+test("a zone read through the resolver says where its referral came from", async () => {
+	const r = await audit({ exampleAddrs: ["172.64.33.1", "172.64.32.1"] });
+	const f = r.findings.find((x) => x.code === "via-resolver");
+	assert.ok(f);
+	assert.match(f.message, /referral to it came from the servers of test\., asked directly/);
+	assert.doesNotMatch(f.message, /not seen/);
+	const walk = r.queries.filter((q) => q.transport === "doh" &&
+	    q.qname === "www.example.test.");
+	assert.ok(walk.length > 0 && walk.every((q) => q.role === "resolver"));
+});
+
+test("glue for a name in a zone further down is checked there", async () => {
+	/*
+	 * ns1.nic.test. is in nic.test., delegated from test. to a server of
+	 * its own, as pch.nic.ht. is in nic.ht. under ht. nic.test. has
+	 * another address for it than the glue.
+	 */
+	const nic: ZoneSpec = {
+		apex: "nic.test.",
+		records: [
+			["nic.test.", T.SOA, 3600, rd.SOA("ns.nic.test.", 1)],
+			["nic.test.", T.NS, 3600, rd.NS("ns.nic.test.")],
+			["ns.nic.test.", T.A, 3600, rd.A("203.0.113.40")],
+			["ns1.nic.test.", T.A, 3600, rd.A("192.0.2.99")],
+			["ns2.nic.test.", T.A, 3600, rd.A("198.51.100.12")],
+		],
+	};
+	const r = await audit({ testExtra: [
+		["nic.test.", T.NS, 3600, rd.NS("ns.nic.test.")],
+		["ns.nic.test.", T.A, 3600, rd.A("203.0.113.40")],
+	], moreServers: { "203.0.113.40": [nic] } });
+	const f = r.findings.filter((x) => x.code === "glue-child-differ");
+	assert.equal(f.length, 1, JSON.stringify(r.findings, null, 1));
+	assert.match(f[0].message, /ns1\.nic\.test\. A is 192\.0\.2\.11 but its own zone serves 192\.0\.2\.99/);
+	assert.ok(!codes(r).includes("do-ignored"),
+	    JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a KSK with no DS is a notice", async () => {
+	const spare = await genKey(13, 257);
+	const r = await audit({ exampleKeys: [keys.example, spare],
+	    exampleDS: [await dsFor("example.test.", keys.example)] });
+	const f = r.findings.find((x) => x.code === "ksk-no-ds");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.match(f.message, new RegExp(`key ${spare.tag} `));
+	assert.equal(r.findings.filter((x) => x.code === "ksk-no-ds").length, 1);
+	assert.deepEqual(codes(r), []);
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a Unix-time serial that moves during the audit is not skew", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const zone = async (serial: number) => {
+		const spec: ZoneSpec = { apex: "example.test.", keys:
+		    [keys.example], records: [
+			["example.test.", T.SOA, 3600, rd.SOA("ns1.example.test.",
+			    serial)],
+			["example.test.", T.NS, 3600, rd.NS("ns1.example.test.")],
+			["example.test.", T.NS, 3600, rd.NS("ns2.example.test.")],
+			["ns1.example.test.", T.A, 3600, rd.A("192.0.2.21")],
+			["ns2.example.test.", T.A, 3600, rd.A("198.51.100.22")],
+			["www.example.test.", T.A, 300, rd.A("198.51.100.80")],
+		] };
+		return new Zone(spec).sign(spec);
+	};
+	const r = await audit({ exampleServers: {
+	    "192.0.2.21": { zones: [await zone(now)] },
+	    "198.51.100.22": { zones: [await zone(now + 4)] } } });
+	assert.ok(!codes(r).includes("serial-skew"),
+	    JSON.stringify(r.findings, null, 1));
+	assert.ok(r.findings.some((x) => x.code === "serial-moved"));
+});
+
+test("a CDS asking for a new DS is reported as pending", async () => {
+	const r = await audit({ extra: [["example.test.", T.CDS, 3600,
+	    await dsFor("example.test.", keys.other)]] });
+	const f = r.findings.find((x) => x.code === "cds-pending");
+	assert.ok(f, JSON.stringify(r.findings, null, 1));
+	assert.match(f.message, new RegExp(`add key ${keys.other.tag}; ` +
+	    `remove key ${keys.example.tag}`));
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+});
+
+test("a CDS that matches the DS asks for nothing", async () => {
+	const r = await audit({ extra: [["example.test.", T.CDS, 3600,
+	    await dsFor("example.test.", keys.example)]] });
+	assert.ok(!r.findings.some((x) => x.code.startsWith("cds-")),
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("the CDS delete form is a notice", async () => {
+	const r = await audit({ extra: [["example.test.", T.CDS, 3600,
+	    Uint8Array.from([0, 0, 0, 0, 0])]] });
+	assert.ok(r.findings.some((x) => x.code === "cds-delete"),
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("CDS and CDNSKEY that differ are a warning", async () => {
+	const r = await audit({ extra: [
+		["example.test.", T.CDS, 3600, await dsFor("example.test.",
+		    keys.example)],
+		["example.test.", T.CDNSKEY, 3600, keys.other.rdata],
+	] });
+	assert.ok(codes(r).includes("cds-cdnskey-differ"),
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("the answer is given in one line", async () => {
+	let r = await audit();
+	assert.equal(r.summary.answer, "www.example.test. 300 A " +
+	    "198.51.100.80 (from 2 server addresses)");
+	r = await audit({}, { name: "nope.example.test" });
+	assert.match(r.summary.answer, /^NXDOMAIN: nope\.example\.test\. does not exist/);
+	r = await audit({}, { name: "www.example.test", type: "TXT" });
+	assert.match(r.summary.answer, /^NODATA: www\.example\.test\. exists but has no TXT/);
+	assert.match(auditText(r), /^;; ANSWER: NODATA/m);
+});
+
 test("arguments are checked", async () => {
 	const w = await build();
 	await assert.rejects(runAudit(w.t, {}, w.opts), /name is required/);
@@ -651,6 +804,16 @@ test("dns_audit runs through MCP and answers in text", async () => {
 	assert.equal(j.result.isError, false);
 	assert.match(j.result.content[0].text, /^; korimako dns_audit example\.test\. A/);
 	assert.match(j.result.content[0].text, /;; FINDINGS/);
+	assert.match(j.result.content[0].text, /^;; ANSWER: /m);
+	/* The evidence nobody cites is left out unless asked for. */
+	assert.doesNotMatch(j.result.content[0].text, /;; RESPONSES/);
+	assert.match(j.result.content[0].text, /evidence true to see them all/);
+	const all = await mcp({}, auditCall(2, { name: "example.test",
+	    families: ["ipv4"], max_queries: 5, evidence: true }));
+	assert.match(all.result.content[0].text, /;; RESPONSES/);
+	const bad = await mcp({}, auditCall(3, { name: "example.test",
+	    evidence: "yes" }));
+	assert.equal(bad.result.isError, true);
 });
 
 test("only one dns_audit per request", async () => {

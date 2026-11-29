@@ -72,6 +72,11 @@ next closer name and the wildcard, each with its hash and the record
 that matches or covers it, and whether the proof holds, holds only
 through opt-out, or fails.
 
+The summary ends with the answer in one line. By default only the
+queries that findings and proofs cite are listed, since a full audit
+can run to 200,000 characters; `evidence` adds every query and every
+response.
+
 | Argument        | Default | Meaning |
 |-----------------|---------|---------|
 | `name`          | (required) | The name to audit. |
@@ -80,6 +85,7 @@ through opt-out, or fails.
 | `families`      | both    | `ipv4`, `ipv6` or both. |
 | `max_queries`   | `300`   | The query budget, up to 1,000. |
 | `time_limit_ms` | `25000` | The time budget, up to 60,000. |
+| `evidence`      | `false` | List every query and response, not only those cited. |
 | `format`        | `text`  | `text` or `json`. |
 
 Name servers on Cloudflare's addresses cannot be reached from a
@@ -90,7 +96,7 @@ request, and 500 an hour for the whole service. See
 
 ## Using it
 
-Add `https://korimako.<your-subdomain>.workers.dev/mcp` as a custom
+Add `https://korimako.mcp.strandkip.nl/mcp` as a custom
 connector in your MCP client. In claude.ai that is under Settings,
 Connectors, Add custom connector. There is no authentication.
 
@@ -101,6 +107,12 @@ it from there shares one allowance.
 The front page, `/`, answers in plain text to programs and as a web page
 to browsers, chosen by the `Accept` header. The page's icon, favicons and
 fonts are in `public/`, which Workers serves as static assets.
+
+## Problems and suggestions
+
+If it doesn't seem to work, or you have an idea, open an
+[issue](https://github.com/strandkip/korimako/issues) or a pull request,
+or send e-mail to jabley@strandkip.nl. The front page says the same.
 
 ## Privacy and retention
 

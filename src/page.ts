@@ -25,6 +25,8 @@ import { AUDITS_PER_MINUTE, AUDITS_PER_HOUR, REQUESTS_PER_MINUTE }
     from "./limits.ts";
 
 const SOURCE = "https://github.com/strandkip/korimako";
+const ISSUES = `${SOURCE}/issues`;
+const CONTACT = "jabley@strandkip.nl";
 
 export function aboutText(version: string): string {
 	return `korimako ${version}
@@ -52,6 +54,10 @@ Caveats: one vantage point; TCP only, because Workers cannot send UDP;
 name servers on Cloudflare's own addresses cannot be reached, so
 dns_audit reads those zones through 1.1.1.1 and marks them as not
 authoritative.
+
+Problems and suggestions: if it doesn't seem to work, or you have an
+idea, open an issue or a pull request at ${ISSUES},
+or send e-mail to ${CONTACT}.
 
 Source, licence (ISC) and the AI-assistance disclosure:
 ${SOURCE}
@@ -181,6 +187,11 @@ inconsistent.</p>
 send UDP. Name servers on Cloudflare's own addresses cannot be reached
 from a Worker, so <code>dns_audit</code> reads those zones through 1.1.1.1
 and marks them as not authoritative.</p>
+
+<h2>Problems and suggestions</h2>
+<p>If it doesn't seem to work, or you have an idea, open an
+<a href="${ISSUES}">issue</a> or a pull request on GitHub, or send
+e-mail to <a href="mailto:${CONTACT}">${CONTACT}</a>.</p>
 
 <footer>
 <p>korimako ${version}. The korimako, or bellbird, is a New Zealand bird:

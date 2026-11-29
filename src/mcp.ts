@@ -20,7 +20,7 @@
  * no server-sent events, no state kept between requests.
  */
 
-import { LIMITS, auditText, runAudit } from "./audit.ts";
+import { LIMITS, auditText, compact, runAudit } from "./audit.ts";
 import { digText } from "./present.ts";
 import { RESOLVERS, type Transport, runQuery, toJSON } from "./query.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
@@ -139,13 +139,16 @@ export const TOOLS = [
 		    "and NSEC3 proofs), checks algorithms and digest types " +
 		    "against the IANA registries (RFC 9904), and compares the " +
 		    "final answer across the authoritative servers. It " +
-		    "returns findings, each with a severity (error, warning, " +
+		    "returns a summary with the validation state and a " +
+		    "one-line answer, then findings, each with a severity " +
+		    "(error, warning, " +
 		    "notice), the servers involved and the query ids it rests " +
 		    "on; then each denial-of-existence proof step by step " +
 		    "(closest encloser, next closer name, wildcard, and the " +
 		    "NSEC or NSEC3 record that matches or covers each); then " +
-		    "every query and every distinct response as " +
-		    "evidence. The final zone and its parent are audited at " +
+		    "the zones, and the queries the findings cite. With " +
+		    "evidence set, every query and every distinct response " +
+		    "follows, which can run to 200,000 characters. The final zone and its parent are audited at " +
 		    "every address; the cuts above are sampled unless " +
 		    "thorough is set. Servers on Cloudflare's own addresses " +
 		    "cannot be reached from here; those zones are read " +
@@ -171,6 +174,10 @@ export const TOOLS = [
 				time_limit_ms: { type: "integer", description:
 				    `Time budget in ms, default ${LIMITS.timeMs}, ` +
 				    `at most ${LIMITS.timeMaxMs}.` },
+				evidence: { type: "boolean", description:
+				    "Include every query and every distinct " +
+				    "response, not only the queries findings " +
+				    "cite. Default false." },
 				format: { type: "string", enum: ["text", "json"],
 				    description: "text (default) or json." },
 			},
@@ -255,6 +262,9 @@ async function callAudit(t: Transport, args: { [k: string]: unknown },
 	const format = args.format ?? "text";
 	if (format !== "text" && format !== "json")
 		return toolError("format must be text or json");
+	if (args.evidence !== undefined && typeof args.evidence !== "boolean")
+		return toolError("evidence must be true or false");
+	const { evidence, ...rest } = args;
 	try {
 		const r = await (async () => {
 			/* Check the arguments before spending an admission. */
@@ -264,7 +274,8 @@ async function callAudit(t: Transport, args: { [k: string]: unknown },
 			    null;
 			if (refused !== null)
 				throw new DnsInputError(refused);
-			return runAudit(t, args, { colo: ctx.colo });
+			const full = await runAudit(t, rest, { colo: ctx.colo });
+			return evidence === true ? full : compact(full);
 		})();
 		const text = format === "json" ? JSON.stringify(r, null, 1) :
 		    auditText(r);

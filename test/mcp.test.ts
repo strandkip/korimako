@@ -330,6 +330,8 @@ test("the front page is text for programs and HTML for browsers",
 		assert.match(body, /POST \/mcp/);
 		assert.match(body, /120 requests a minute; 6 audits a minute/);
 		assert.match(body, /500 audits an hour/);
+		assert.match(body, /github\.com\/strandkip\/korimako\/issues/);
+		assert.match(body, /jabley@strandkip\.nl/);
 	}
 	const browser = "text/html,application/xhtml+xml,application/xml;" +
 	    "q=0.9,*/*;q=0.8";
@@ -341,6 +343,8 @@ test("the front page is text for programs and HTML for browsers",
 	const html = await r.text();
 	assert.match(html, /<code class="endpoint">https:\/\/korimako\.test\/mcp</);
 	assert.match(html, /src="\/strandkip\.svg"/);
+	assert.match(html, /href="mailto:jabley@strandkip\.nl"/);
+	assert.match(html, /korimako\/issues">issue</);
 	assert.doesNotMatch(html, /<script|https?:\/\/fonts\./);
 	const head = await handleRequest(new Request("https://korimako.test/",
 	    { method: "HEAD", headers: { accept: browser } }), {}, t);

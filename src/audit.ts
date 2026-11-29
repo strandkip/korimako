@@ -131,6 +131,8 @@ interface Rec {
 	error?: string;
 	unreachable?: boolean;
 	skipped?: string;
+	/* Asked of a zone below r.zone, which r.zone's keys do not sign. */
+	apart?: boolean;
 	msg?: Message;
 	response?: string;
 	/* Filled in by validation: NSEC and NSEC3 records whose RRSIGs held. */
@@ -223,6 +225,16 @@ function inPrefix(a: Uint8Array, p: { bytes: Uint8Array; len: number }):
 }
 
 const CF = CLOUDFLARE_PREFIXES.map(parsePrefix);
+
+/*
+ * How a Worker's connect() fails for an address it may not reach: at
+ * once, without a packet leaving, with one of these messages.
+ */
+const REFUSED_MS = 100;
+
+function refusedHere(error: string): boolean {
+	return /stream was cancelled|network connection lost/i.test(error);
+}
 
 export function isCloudflare(address: string): boolean {
 	const b = addrBytes(address);
@@ -324,6 +336,7 @@ class Audit {
 	readonly zones: Zone[] = [];
 	final: Zone | null = null;
 	stopped: string | null = null;
+	answer = "";
 	hints = ROOT_HINTS;
 	anchors = TRUST_ANCHORS;
 
@@ -485,8 +498,9 @@ class Audit {
 			    j.qtype, "tcp");
 			if (a.reach === "unreachable-from-vantage") {
 				r.unreachable = true;
-				r.error = "Cloudflare address: a Worker cannot " +
-				    "connect to it";
+				r.error = isCloudflare(a.address) ? "Cloudflare " +
+				    "address: a Worker cannot connect to it" : "a Worker " +
+				    "cannot connect to this address";
 				continue;
 			}
 			const why = this.budget.take(a.address,
@@ -530,7 +544,19 @@ class Audit {
 			else
 				this.record(r, o, null, ids[i], rtt);
 		});
-		if (recs.some((r) => r.msg !== undefined))
+		if (rtt < REFUSED_MS && recs.every((r) => r.error !== undefined &&
+		    refusedHere(r.error))) {
+			/*
+			 * connect() failed at once, as it does for Cloudflare's
+			 * own addresses, so the address most likely appears on
+			 * Cloudflare's edge without being in its prefixes. The
+			 * E and F root servers' addresses do, because Cloudflare
+			 * provides additional infrastructure that supports them.
+			 */
+			a.reach = "unreachable-from-vantage";
+			for (const r of recs)
+				r.unreachable = true;
+		} else if (recs.some((r) => r.msg !== undefined))
 			a.reach = "tcp";
 		else if (a.reach === "not-asked")
 			a.reach = "no-response";
@@ -772,6 +798,10 @@ class Audit {
 				break;
 			}
 			await this.queryZone(z, "sampled");
+			if (!z.viaResolver && z.parent !== null &&
+			    this.useResolverIfNeeded(z, z.hidden ||
+			    z.parent.viaResolver ? null : z.parent))
+				await this.queryZone(z, "sampled");
 			const next = await this.step(z);
 			if (next === null)
 				break;
@@ -857,7 +887,7 @@ class Audit {
 				}
 		}
 		await this.resolveMissing(c);
-		this.useResolverIfNeeded(c);
+		this.useResolverIfNeeded(c, p.viaResolver ? null : p);
 		return c;
 	}
 
@@ -902,7 +932,7 @@ class Audit {
 		    "the answer came from a resolver" : "the same servers " +
 		    "answer for both sides"}`, [r0]);
 		await this.resolveMissing(c);
-		this.useResolverIfNeeded(c);
+		this.useResolverIfNeeded(c, null);
 		return c;
 	}
 
@@ -938,18 +968,27 @@ class Audit {
 		await Promise.all(work);
 	}
 
-	useResolverIfNeeded(z: Zone): void {
+	/*
+	 * Read z through 1.1.1.1 if a Worker can reach none of its servers.
+	 * referrer is the zone whose servers gave the referral to z, asked
+	 * directly, or null if no referral was seen.
+	 */
+	useResolverIfNeeded(z: Zone, referrer: Zone | null): boolean {
 		const all = this.addresses(z);
-		if (all.length > 0 && all.some((x) =>
+		if (all.length === 0 || all.some((x) =>
 		    x.a.reach !== "unreachable-from-vantage"))
-			return;
-		if (all.length === 0)
-			return;
+			return false;
 		z.viaResolver = true;
+		const where = all.every((x) => isCloudflare(x.a.address)) ?
+		    "is on Cloudflare, which a Worker cannot reach" :
+		    "is out of a Worker's reach";
 		this.find("via-resolver", "notice", z, `every server of ${z.text} ` +
-		    `is on Cloudflare, which a Worker cannot reach, so its data ` +
-		    `came from 1.1.1.1 and is not authoritative; TTLs are the ` +
-		    `resolver's and the parent's referral was not seen`);
+		    `${where}, so ${z.text}'s own data came from 1.1.1.1 and is ` +
+		    `not authoritative, with the resolver's TTLs; ` + (referrer ?
+		    `the referral to it came from the servers of ` +
+		    `${referrer.text}, asked directly` : `no referral to it was ` +
+		    `seen`));
+		return true;
 	}
 
 	/* Servers the child lists at its apex that the parent does not. */
@@ -1023,6 +1062,63 @@ class Audit {
 		});
 		await this.run(at.flatMap(({ s, a }, k) => jobs[k].length === 0 ?
 		    [] : [() => this.batch(z, s, a, jobs[k])]));
+		await this.glueBelowCut(z, types);
+	}
+
+	/*
+	 * A name server name of z's in a zone below z, as pch.nic.ht. is in
+	 * nic.ht. under ht.: z's servers refer the glue query onwards, so
+	 * ask one of that zone's servers instead, through 1.1.1.1 if a
+	 * Worker cannot reach any, for glueVsChild to compare.
+	 */
+	async glueBelowCut(z: Zone, types: number[]): Promise<void> {
+		const done = new Set<string>();
+		const tasks: (() => Promise<unknown>)[] = [];
+		for (const r of this.recsOf(z, "glue")) {
+			const m = r.msg as Message;
+			const name = nameText(r.qname);
+			if (m.header.aa || done.has(name) || (r.qtype !== T.A &&
+			    r.qtype !== T.AAAA))
+				continue;
+			const ns = m.authority.filter((x) => x.type === T.NS);
+			if (m.answer.length > 0 || ns.length === 0)
+				continue;
+			const cut = ownerOf(ns[0]);
+			if (!isSubdomain(cut, z.name) || sameName(cut, z.name) ||
+			    !isSubdomain(r.qname, cut))
+				continue;
+			done.add(name);
+			const targets = new Set(ns.map((x) => String(x.fields?.target ??
+			    x.rdata).toLowerCase()));
+			let pick: { s: Server; a: Addr } | null = null;
+			for (const x of m.additional) {
+				const t = x.name.toLowerCase();
+				if ((x.type !== T.A && x.type !== T.AAAA) ||
+				    !targets.has(t) || typeof x.fields?.address !== "string")
+					continue;
+				const s: Server = { name: t, addresses: [],
+				    inParent: false, inChild: false };
+				this.addAddress(s, x.fields.address, "glue");
+				const a = s.addresses[0];
+				if (this.families.has(a.family) &&
+				    a.reach !== "unreachable-from-vantage") {
+					pick = { s, a };
+					break;
+				}
+			}
+			const p = pick;
+			const jobs = types.map((qtype) => ({ role: "glue" as Role,
+			    qname: r.qname, qtype }));
+			const mark = (rs: Rec[]) => {
+				for (const x of rs)
+					x.apart = true;
+			};
+			tasks.push(p !== null ? async () => mark(await this.batch(z,
+			    p.s, p.a, jobs)) : async () => mark(await Promise.all(
+			    types.map((t) => this.viaResolver(z, "glue", r.qname,
+			    t)))));
+		}
+		await this.run(tasks);
 	}
 
 	/* ---- Analysis ---- */
@@ -1069,10 +1165,23 @@ class Audit {
 					    r.transport === "tcp");
 					if (recs.length === 0)
 						continue;
-					if (a.reach === "unreachable-from-vantage")
+					if (a.reach === "unreachable-from-vantage" &&
+					    isCloudflare(a.address))
 						this.find("unreachable-from-vantage", "notice", z,
 						    "Cloudflare addresses, which a Worker cannot " +
 						    "reach; not a fault in the zone", recs);
+					else if (a.reach === "unreachable-from-vantage")
+						this.find("unreachable-from-vantage", "notice", z,
+						    "addresses a Worker cannot reach: the " +
+						    "connection fails at once, as it does for " +
+						    "Cloudflare's own addresses; not a fault in " +
+						    "the zone" + (z.parent === null && ["e", "f"]
+						    .some((l) => s.name === `${l}.root-servers.net.`) ?
+						    ". Cloudflare provides additional " +
+						    "infrastructure that supports the E and F " +
+						    "root servers, so their addresses appear on " +
+						    "Cloudflare's edge; E is run by NASA and F by " +
+						    "ISC" : ""), recs);
 					else if (recs.every((r) => r.error !== undefined))
 						this.find("no-response", "warning", z,
 						    "no answer over TCP", recs);
@@ -1228,7 +1337,9 @@ class Audit {
 	glueVsChild(z: Zone): void {
 		for (const r of this.recsOf(z, "glue")) {
 			const m = r.msg as Message;
-			if (!m.header.aa || (r.qtype !== T.A && r.qtype !== T.AAAA))
+			const doh = r.transport === "doh";
+			if ((!m.header.aa && !doh) || (r.qtype !== T.A &&
+			    r.qtype !== T.AAAA))
 				continue;
 			const name = nameText(r.qname);
 			const s = z.servers.find((x) => x.name === name);
@@ -1249,8 +1360,11 @@ class Audit {
 			if (JSON.stringify(glue) !== JSON.stringify(child))
 				this.find("glue-child-differ", "warning", z, `glue for ` +
 				    `${name} ${typeName(r.qtype)} is ` +
-				    `${glue.join(", ") || "absent"} but ${z.text} ` +
-				    `serves ${child.join(", ") || "nothing"}`, [r]);
+				    `${glue.join(", ") || "absent"} but ` +
+				    `${z.servers.some((x) => x.name === r.server) ?
+				    z.text : "its own zone"} ` +
+				    `serves ${child.join(", ") || "nothing"}` +
+				    (doh ? ", through 1.1.1.1" : ""), [r]);
 		}
 	}
 
@@ -1271,9 +1385,16 @@ class Audit {
 			    `${f.expire} ${f.minimum}`;
 			others.set(o, [...(others.get(o) ?? []), r]);
 		}
-		if (serials.size > 1) {
-			const list = [...serials].sort((a, b) =>
-			    serialCompare(a[0], b[0]));
+		const list = [...serials].sort((a, b) => serialCompare(a[0], b[0]));
+		const moved = serials.size > 1 && this.serialMoved(list[0][0],
+		    list[list.length - 1][0]);
+		if (moved)
+			this.find("serial-moved", "notice", z, `the SOA serial is a ` +
+			    `Unix time and went from ${list[0][0]} to ` +
+			    `${list[list.length - 1][0]} during the audit, so the ` +
+			    `zone was updated while it ran; that is not skew`,
+			    list.flatMap((x) => x[1]), "RFC 1982");
+		else if (serials.size > 1) {
 			this.find("serial-skew", "warning", z, `servers give ` +
 			    `different SOA serials, oldest first: ` + list.map(([s,
 			    rs]) => `${s} from ${[...new Set(rs.map((r) =>
@@ -1330,6 +1451,51 @@ class Audit {
 			    `one IPv4 /24 or IPv6 /48`, [], "RFC 2182 section 3.1");
 	}
 
+	/*
+	 * The final answer in one line, from the answer most servers gave:
+	 * the records, or NXDOMAIN, or NODATA.
+	 */
+	answerLine(g: Map<string, Rec[]>, z: Zone): string {
+		const q = `${nameText(this.qname)} ${typeName(this.qtype)}`;
+		const groups = [...g.values()].sort((a, b) => b.length - a.length);
+		if (groups.length === 0)
+			return `none for ${q}: ${this.stopped ?? "no server answered"}`;
+		const rs = groups[0], m = rs[0].msg as Message;
+		const rrs = m.answer.filter((x) => x.type !== T.RRSIG);
+		const n = rs.length;
+		const from = z.viaResolver ? "through 1.1.1.1" :
+		    `from ${n} server address${n === 1 ? "" : "es"}`;
+		let body: string;
+		if (m.rcode === 3)
+			body = `NXDOMAIN: ${nameText(this.qname)} does not exist`;
+		else if (m.rcode !== 0)
+			body = `${rcodeName(m.rcode)} for ${q}`;
+		else if (rrs.length === 0)
+			body = `NODATA: ${nameText(this.qname)} exists but has no ` +
+			    `${typeName(this.qtype)}`;
+		else {
+			const shown = rrs.slice(0, 8).map((x) => `${x.name} ${x.ttl} ` +
+			    `${typeName(x.type)} ${x.rdata}`);
+			body = shown.join("; ") + (rrs.length > 8 ? `; and ` +
+			    `${rrs.length - 8} more` : "");
+		}
+		return (groups.length > 1 ? `servers disagree; the most ` +
+		    `common answer, ` : "") + `${body} (${from})`;
+	}
+
+	/*
+	 * Whether serials a and b (a older) both look like Unix times near
+	 * now, as com.'s do, and lie no further apart than the audit has
+	 * run, with five minutes for the servers to catch up.
+	 */
+	serialMoved(a: number, b: number): boolean {
+		const now = this.t.now() / 1000;
+		const near = (x: number) => Math.abs(x - now) < 366 * 86400;
+		const gap = (b - a + 0x100000000) % 0x100000000;
+		return near(a) && near(b) && gap <= (this.t.now() -
+		    this.started) / 1000 + 300;
+	}
+
 	leaf(): void {
 		const z = this.final;
 		if (z === null)
@@ -1354,6 +1520,7 @@ class Audit {
 					    `${rr.name} is ${typeName(rr.type)} ${rr.rdata}; ` +
 					    `audit that name to follow it`, [r]);
 		}
+		this.answer = this.answerLine(g, z);
 		if (g.size > 1)
 			this.find("answer-disagree", "error", z, `servers give ` +
 			    `${g.size} different answers to ${nameText(this.qname)} ` +
@@ -1397,7 +1564,7 @@ class Audit {
 	 */
 	async checkSigs(r: Rec, z: Zone, now: number): Promise<void> {
 		const m = r.msg;
-		if (m === undefined)
+		if (m === undefined || r.apart)
 			return;
 		r.valid = new Set();
 		r.nsec = [];
@@ -1747,9 +1914,19 @@ class Audit {
 			if (!x.ok && !x.unchecked)
 				this.find("dnskey-unsigned", "error", z, `the DNSKEY ` +
 				    `RRset does not validate from the DS: ${x.why}`, [x.r]);
-		if (results.some((x) => x.ok))
+		if (results.some((x) => x.ok)) {
 			z.state = "secure";
-		else if (unsupported) {
+			/* The root's keys answer to trust anchors, not DS. */
+			for (const k of z.parent === null ? [] : all)
+				if ((k.flags & 0x0181) === 0x0101 && k.protocol === 3 &&
+				    !z.dsSeen.some((d) => d.keyTag === k.tag &&
+				    d.algorithm === k.algorithm))
+					this.find("ksk-no-ds", "notice", z, `key ${k.tag} ` +
+					    `has the SEP flag but no DS at ` +
+					    `${(z.parent as Zone).text} names it; perhaps ` +
+					    `it is published ahead of a rollover`,
+					    results.map((x) => x.r), "RFC 6781 section 4.1.2");
+		} else if (unsupported) {
 			z.state = "indeterminate";
 			this.find("unsupported-by-tool", "notice", z, `${z.text} ` +
 			    `uses an algorithm or digest this tool cannot check`);
@@ -1898,8 +2075,13 @@ class Audit {
 					    `${d.keyTag} names algorithm ${d.algorithm}, which ` +
 					    `is not in the registry`, [], "RFC 9904");
 			}
+			/*
+			 * Key sizes for the zones audited in full, not the root:
+			 * every audit would otherwise say the same about it.
+			 */
 			const facts = new Set<string>();
-			for (const k of this.allKeys(z))
+			for (const k of z.parent === null || z.mode !== "full" ? [] :
+			    this.allKeys(z))
 				if ([5, 7, 8, 10].includes(k.algorithm)) {
 					const b = rsaBits(k.key);
 					if (b !== null)
@@ -1934,6 +2116,123 @@ class Audit {
 				if (n.flags & 1)
 					this.find("nsec3-opt-out", "notice", r.zone,
 					    "NSEC3 opt-out is in use", [r], "RFC 5155");
+		for (const z of this.zones) {
+			const rs = this.recs.filter((r) => r.zone === z &&
+			    (r.nsec3 ?? []).length > 0);
+			if (rs.length > 0 && rs.every((r) => (r.nsec3 ?? [])
+			    .every((n) => (n.flags & 1) === 0)))
+				this.find("nsec3-no-opt-out", "notice", z, "NSEC3 " +
+				    "without opt-out; unless the hashing of names is " +
+				    "wanted, NSEC SHOULD be used in preference to NSEC3",
+				    rs, "RFC 9276 section 3.1");
+		}
+	}
+
+	/*
+	 * What the child's CDS and CDNSKEY ask of the parent (RFC 7344,
+	 * RFC 8078), against the DS RRset the parent serves now.
+	 */
+	async cdsChecks(): Promise<void> {
+		for (const z of this.zones) {
+			const p = z.parent;
+			if (p === null)
+				continue;
+			const get = (t: number) => {
+				for (const r of this.recsOf(z, "child", t)) {
+					const m = r.msg as Message;
+					if (m.header.aa || r.transport === "doh")
+						return { r, rrs: m.answer.filter((x) =>
+						    x.type === t && sameName(ownerOf(x), z.name)) };
+				}
+				return null;
+			};
+			const cds = get(T.CDS), cdnskey = get(T.CDNSKEY);
+			const cdsList = (cds?.rrs ?? []).map((x) => parseDS(x.wire as
+			    Uint8Array)).filter((d): d is DS => d !== null);
+			const keyList = (cdnskey?.rrs ?? []).map((x) => parseDNSKEY(
+			    x.wire as Uint8Array)).filter((k): k is DNSKEY => k !== null);
+			if (cdsList.length === 0 && keyList.length === 0)
+				continue;
+			const recs = [cds?.r, cdnskey?.r].filter((r): r is Rec =>
+			    r !== undefined && (r.msg as Message).answer.length > 0);
+			if (cdsList.some((d) => d.algorithm === 0) ||
+			    keyList.some((k) => k.algorithm === 0)) {
+				this.find("cds-delete", "notice", z, `${z.text} asks ` +
+				    `${p.text} to remove its DS RRset` +
+				    (p.state === "secure" && z.dsSeen.length === 0 ?
+				    `, and there is none` : ""), recs,
+				    "RFC 8078 section 4");
+				continue;
+			}
+			const match = async (d: DS) => {
+				for (const k of keyList)
+					if (await dsMatches(z.name, d, k))
+						return true;
+				return false;
+			};
+			if (cdsList.length > 0 && keyList.length > 0) {
+				let differ = false;
+				for (const d of cdsList)
+					if (digestSupported(d.digestType) && !await match(d))
+						differ = true;
+				for (const k of keyList)
+					if (!cdsList.some((d) => d.keyTag === k.tag &&
+					    d.algorithm === k.algorithm))
+						differ = true;
+				if (differ)
+					this.find("cds-cdnskey-differ", "warning", z, `the CDS ` +
+					    `and CDNSKEY RRsets do not match in content`, recs,
+					    "RFC 7344 section 4");
+			}
+			/* dsSeen holds the parent's DS only where it was checked. */
+			if (p.state !== "secure")
+				continue;
+			const tags = (ds: DS[]) => [...new Set(ds.map((d) =>
+			    d.keyTag))].sort((a, b) => a - b).join(", ");
+			let add: string, drop: string;
+			if (cdsList.length > 0) {
+				add = tags(cdsList.filter((d) => !z.dsSeen.some((y) =>
+				    sameDS(y, d))));
+				drop = tags(z.dsSeen.filter((d) => !cdsList.some((y) =>
+				    sameDS(y, d))));
+			} else {
+				const unmatched: DS[] = [];
+				for (const d of z.dsSeen)
+					if (digestSupported(d.digestType) && !await match(d))
+						unmatched.push(d);
+				drop = tags(unmatched);
+				add = [...new Set(keyList.filter((k) => !z.dsSeen.some((d) =>
+				    d.keyTag === k.tag && d.algorithm === k.algorithm))
+				    .map((k) => k.tag))].sort((a, b) => a - b).join(", ");
+			}
+			if (add !== "" || drop !== "")
+				this.find("cds-pending", "notice", z, `${z.text}'s ` +
+				    `${cdsList.length > 0 ? "CDS" : "CDNSKEY"} asks ` +
+				    `${p.text} to change its DS RRset, not yet done:` +
+				    (add ? ` add key ${add}` : "") + (add && drop ? ";" :
+				    "") + (drop ? ` remove key ${drop}` : ""), recs,
+				    "RFC 7344 section 4.1");
+			/*
+			 * Signed by a key the current DS names, unless this is
+			 * the first DS (RFC 7344 section 4.1).
+			 */
+			const dsTags = new Set(z.dsSeen.map((d) => d.keyTag));
+			if (z.state === "secure" && dsTags.size > 0)
+				for (const [x, t] of [[cds, T.CDS], [cdnskey, T.CDNSKEY]] as
+				    const) {
+					if (x === null || x.rrs.length === 0)
+						continue;
+					const sigs = rrsets((x.r.msg as Message).answer)
+					    .find((y) => y.type === t)?.sigs ?? [];
+					if (!sigs.some(({ sig }) => dsTags.has(sig.keyTag) &&
+					    sameName(sig.signer, z.name)))
+						this.find("cds-signer", "warning", z, `the ` +
+						    `${typeName(t)} RRset is not signed by a key ` +
+						    `that a DS at ${p.text} names, so ${p.text} ` +
+						    `should not act on it`, [x.r],
+						    "RFC 7344 section 4.1");
+				}
+		}
 	}
 
 	/* ---- Output ---- */
@@ -1970,8 +2269,12 @@ class Audit {
 			    root_hints: ROOT_HINTS_VERSION,
 			    trust_anchors: this.liveAnchors(this.t.now()).map((a) =>
 			    a.keyTag) },
-			summary: { validation, errors: count("error"),
-			    warnings: count("warning"), notices: count("notice") },
+			summary: { validation, answer: this.answer ||
+			    `none for ${nameText(this.qname)} ` +
+			    `${typeName(this.qtype)}: ${this.stopped ??
+			    "the walk did not reach a zone that answers"}`,
+			    errors: count("error"), warnings: count("warning"),
+			    notices: count("notice") },
 			findings,
 			proofs: this.proofList(),
 			zones: this.zones.map((z) => ({
@@ -1995,7 +2298,10 @@ class Audit {
 				    algorithm: k.algorithm, flags: k.flags })),
 			})),
 			queries: this.recs.map((r) => ({
-				id: r.id, zone: r.zone.text, role: r.role, server: r.server,
+				/* The walk query through 1.1.1.1 is not the parent's. */
+				id: r.id, zone: r.zone.text, role: r.transport === "doh" &&
+				    r.role === "parent" ? "resolver" : r.role,
+				server: r.server,
 				address: r.address, transport: r.transport,
 				qname: nameText(r.qname), qtype: typeName(r.qtype),
 				...(r.msg ? { rcode: rcodeName(r.msg.rcode),
@@ -2120,13 +2426,29 @@ export interface AuditResult {
 	vantage: { colo?: string; started: string; duration_ms: number };
 	budget: { queries: number; max_queries: number; exhausted: boolean };
 	policy: { [k: string]: unknown };
-	summary: { validation: State; errors: number; warnings: number;
-	    notices: number };
+	summary: { validation: State; answer: string; errors: number;
+	    warnings: number; notices: number };
 	findings: Finding[];
 	proofs: Proof[];
 	zones: unknown[];
 	queries: { [k: string]: unknown }[];
 	responses: { [k: string]: unknown };
+	/* Set when the evidence was cut down to what is cited. */
+	omitted?: { queries: number; responses: number };
+}
+
+/*
+ * The result without the evidence nobody cites: only the queries named
+ * by a finding or a proof, and no responses. A full audit runs to
+ * 200,000 characters, past what an agent's client will take.
+ */
+export function compact(r: AuditResult): AuditResult {
+	const cited = new Set<string>([...r.findings.flatMap((f) => f.evidence),
+	    ...r.proofs.flatMap((p) => p.responses)]);
+	const queries = r.queries.filter((q) => cited.has(String(q.id)));
+	return { ...r, queries, responses: {}, omitted: {
+	    queries: r.queries.length - queries.length,
+	    responses: Object.keys(r.responses).length } };
 }
 
 function int(v: unknown, name: string, dflt: number, max: number): number {
@@ -2185,6 +2507,7 @@ export async function runAudit(t: Transport, args: AuditArgs,
 	await a.validate();
 	await a.leafProofs();
 	a.policy();
+	await a.cdsChecks();
 	return a.result(opts.colo);
 }
 
@@ -2201,7 +2524,8 @@ export function auditText(r: AuditResult): string {
 	    `trust anchors ${(p.trust_anchors as number[]).join(" ")}`);
 	const s = r.summary;
 	out.push(`;; SUMMARY: ${s.validation}; ${s.errors} errors, ` +
-	    `${s.warnings} warnings, ${s.notices} notices`, "");
+	    `${s.warnings} warnings, ${s.notices} notices`);
+	out.push(`;; ANSWER: ${s.answer}`, "");
 	out.push(";; FINDINGS");
 	if (r.findings.length === 0)
 		out.push("; none");
@@ -2263,14 +2587,20 @@ export function auditText(r: AuditResult): string {
 			out.push(`  DNSKEY: ${z.dnskey.map((k) => `${k.key_tag} ` +
 			    `${k.algorithm} ${k.flags}`).join(", ")}`);
 	}
-	out.push("", ";; QUERIES: id zone role server address qname qtype " +
-	    "rcode flags nsid ms response");
+	out.push("", `;; QUERIES${r.omitted ? ", those cited" : ""}: id zone ` +
+	    "role server address qname qtype rcode flags nsid ms response");
 	for (const q of r.queries)
 		out.push([q.id, q.zone, q.role, q.server, q.address, q.qname,
 		    q.qtype, q.rcode ?? "-", (q.flags as string[] | undefined)
 		    ?.join(",") || "-", q.nsid ?? "-", q.rtt_ms ?? "-",
 		    q.response ?? (q.error ? `error: ${q.error}` : q.skipped ?
 		    `skipped: ${q.skipped}` : "-")].join(" "));
+	if (r.omitted) {
+		out.push("", `; ${r.omitted.queries} other queries and ` +
+		    `${r.omitted.responses} responses left out; audit again with ` +
+		    `evidence true to see them all`);
+		return out.join("\n") + "\n";
+	}
 	out.push("", ";; RESPONSES");
 	for (const [id, v] of Object.entries(r.responses)) {
 		const x = v as { rcode: string; flags: string[]; answer: string[];
