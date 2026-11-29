@@ -136,12 +136,14 @@ ISC; see [LICENSE](LICENSE). The code was written mostly with an AI
 model (Claude, by Anthropic), and it is not settled whether copyright
 applies to such code. Where it does, these are the terms.
 
-The licence does not cover the Strandkip artwork in `public/`
+The ISC licence does not cover the Strandkip artwork in `public/`
 (`strandkip.svg`, `favicon.svg`, `favicon-32.png`,
-`apple-touch-icon.png`): the logos belong to Strandkip and are not
-licensed for reuse. They come from strandkip/private, `graphics/`, and
-are copied unchanged. The Poppins fonts are subsets of the originals,
-under the SIL Open Font License in `public/Poppins-OFL.txt`.
+`apple-touch-icon.png`). That is all rights reserved: see
+[LICENSE.artwork](LICENSE.artwork). Do not use it without permission,
+and remove or replace it if you run korimako yourself. The artwork is
+copied unchanged from strandkip/private, `graphics/`. The Poppins fonts
+are subsets of the originals, under the SIL Open Font License in
+`public/Poppins-OFL.txt`.
 
 This repository follows the
 [Strandkip conventions](https://github.com/strandkip/conventions),

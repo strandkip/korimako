@@ -187,7 +187,8 @@ and marks them as not authoritative.</p>
 one calls and others answer.</p>
 <p>Written mostly by AI coding agents, with a human herding them.
 <a href="${SOURCE}">Source, ISC licence and the AI-assistance
-disclosure</a>. A Strandkip Robot Herding project.</p>
+disclosure</a>. A Strandkip Robot Herding project; the Strandkip
+artwork is &copy; Joe Abley, all rights reserved.</p>
 </footer>
 </body>
 </html>
