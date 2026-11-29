@@ -45,6 +45,9 @@ interface Opts {
 	testExtra?: [string, number, number, Uint8Array][];
 	testNsec3?: ZoneSpec["nsec3"];
 	exampleAddrs?: [string, string];
+	/* More zones on test.'s servers, and more servers, by address. */
+	testAlso?: ZoneSpec[];
+	moreServers?: { [a: string]: ZoneSpec[] };
 }
 
 const keys = {
@@ -121,23 +124,31 @@ async function build(o: Opts = {}) {
 		],
 	};
 	const root = await new Zone(rootSpec).sign(rootSpec);
+	const also = await Promise.all((o.testAlso ?? []).map((x) =>
+	    new Zone(x).sign(x)));
 	const servers: { [a: string]: Server } = {
 		"192.0.2.1": { zones: [root], nsid: "root1" },
 		"198.51.100.2": { zones: [root] },
-		[t1]: { zones: o.shared ? [tz, example] : [tz] },
-		[t2]: { zones: o.shared ? [tz, example] : [tz] },
+		[t1]: { zones: [tz, ...(o.shared ? [example] : []), ...also] },
+		[t2]: { zones: [tz, ...(o.shared ? [example] : []), ...also] },
 		[e1]: { zones: [example], ...o.exampleServers?.[e1] },
 		[e2]: { zones: [example], ...o.exampleServers?.[e2] },
 	};
 	for (const [a, s] of Object.entries(o.exampleServers ?? {}))
 		if (servers[a] === undefined)
 			servers[a] = { zones: [example], ...s };
-	const w = world(servers, [root, tz, example]);
+	const more: Zone[] = [];
+	for (const [a, specs] of Object.entries(o.moreServers ?? {})) {
+		const zs = await Promise.all(specs.map((x) => new Zone(x).sign(x)));
+		more.push(...zs);
+		servers[a] = { zones: zs };
+	}
+	const w = world(servers, [root, tz, example, ...also, ...more]);
 	const rootDS = await dsFor(".", keys.root);
 	const hex = [...rootDS.subarray(4)].map((b) => b.toString(16)
 	    .padStart(2, "0")).join("").toUpperCase();
 	return {
-		...w, example, tz,
+		...w, example, tz, servers,
 		opts: {
 			hints: [
 				{ name: "root-ns1.test.", addresses: ["192.0.2.1"] },
@@ -473,6 +484,84 @@ test("a cut served by the parent's own servers is found", async () => {
 	assert.ok(r.findings.some((f) => f.code === "hidden-cut"));
 	assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
 	    [".", "test.", "example.test."]);
+});
+
+test("name servers in a separate unsigned zone are not do-ignored", async () => {
+	/*
+	 * nic.test. is its own unsigned zone, delegated insecurely from
+	 * test. and served by test.'s own servers, as nic.io. is under io.
+	 * Their answers for ns1.nic.test. carry no RRSIG, rightly.
+	 */
+	const nic: ZoneSpec = {
+		apex: "nic.test.",
+		records: [
+			["nic.test.", T.SOA, 3600, rd.SOA("ns1.nic.test.", 1)],
+			["nic.test.", T.NS, 3600, rd.NS("ns1.nic.test.")],
+			["nic.test.", T.NS, 3600, rd.NS("ns2.nic.test.")],
+			["ns1.nic.test.", T.A, 300, rd.A("192.0.2.11")],
+			["ns2.nic.test.", T.A, 300, rd.A("198.51.100.12")],
+		],
+	};
+	const r = await audit({ testExtra: [
+		["nic.test.", T.NS, 3600, rd.NS("ns1.nic.test.")],
+		["nic.test.", T.NS, 3600, rd.NS("ns2.nic.test.")],
+	], testAlso: [nic] });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a signed zone is still held to its RRSIGs", async () => {
+	/* The same names, but in test. itself, with the RRSIGs stripped. */
+	const strip = (resp: Uint8Array, qname: string, qtype: number) => {
+		if (!qname.startsWith("ns1.nic.") || qtype !== T.A)
+			return resp;
+		const m = decodeMessage(resp);
+		const id = m.header.id;
+		return encodeResponse({ id, name: qname, type: qtype }, { aa: true,
+		    d: true, answer: m.answer.filter((x) => x.type !== T.RRSIG)
+		    .map((x) => ({ name: x.name, type: x.type, ttl: x.ttl,
+		    rdata: x.wire as Uint8Array })) });
+	};
+	const w = await build();
+	for (const a of ["192.0.2.11", "198.51.100.12"])
+		w.servers[a].mangle = strip;
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, w.opts);
+	assert.ok(r.findings.some((f) => f.code === "do-ignored"),
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("a signed cut below a referral's parent is found", async () => {
+	/*
+	 * example.test. is on test.'s servers, and delegates sub.example.test.
+	 * insecurely elsewhere, as net.nz. sits on nz.'s servers and
+	 * delegates internetnz.net.nz. Asked for www.sub.example.test.,
+	 * test.'s servers refer straight to sub.example.test., with
+	 * example.test.'s NSEC proof.
+	 */
+	const sub: ZoneSpec = {
+		apex: "sub.example.test.",
+		records: [
+			["sub.example.test.", T.SOA, 3600, rd.SOA("ns.sub.example.test.",
+			    1)],
+			["sub.example.test.", T.NS, 3600, rd.NS("ns.sub.example.test.")],
+			["sub.example.test.", T.NS, 3600, rd.NS("ns2.sub.example.test.")],
+			["ns.sub.example.test.", T.A, 3600, rd.A("203.0.113.30")],
+			["ns2.sub.example.test.", T.A, 3600, rd.A("198.51.100.31")],
+			["www.sub.example.test.", T.A, 300, rd.A("203.0.113.80")],
+		],
+	};
+	const r = await audit({ shared: true, extra: [
+		["sub.example.test.", T.NS, 3600, rd.NS("ns.sub.example.test.")],
+		["sub.example.test.", T.NS, 3600, rd.NS("ns2.sub.example.test.")],
+		["ns.sub.example.test.", T.A, 3600, rd.A("203.0.113.30")],
+		["ns2.sub.example.test.", T.A, 3600, rd.A("198.51.100.31")],
+	], moreServers: { "203.0.113.30": [sub], "198.51.100.31": [sub] } },
+	    { name: "www.sub.example.test" });
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "insecure");
+	assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
+	    [".", "test.", "example.test.", "sub.example.test."]);
 });
 
 test("an apex question is still asked as the walk query", async () => {

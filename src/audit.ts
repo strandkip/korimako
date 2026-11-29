@@ -708,6 +708,55 @@ class Audit {
 		return best;
 	}
 
+	/*
+	 * A cut between z and a referral's cut, hidden because z's servers
+	 * also serve the zone in between and answer from it, as nz.'s
+	 * servers refer straight to internetnz.net.nz. from net.nz. The
+	 * referral's NSEC, NSEC3 or DS are then signed by that zone; if
+	 * nothing is signed, ask one of the servers for the SOA of each name
+	 * in between, the way a resolver minimising its queries would find
+	 * it. Returns the highest such cut, so the walk takes them in turn.
+	 */
+	async cutBetween(z: Zone, cut: Name, recs: Rec[]): Promise<Name | null> {
+		if (cut.length <= z.name.length + 1)
+			return null;
+		const inside = (n: Name) => isSubdomain(cut, n) &&
+		    isSubdomain(n, z.name) && !sameName(n, z.name) &&
+		    !sameName(n, cut);
+		let best: Name | null = null;
+		let signed = false;
+		for (const r of recs)
+			for (const rr of r.msg?.authority ?? [])
+				if (rr.type === T.RRSIG && rr.wire !== undefined) {
+					const sig = parseRRSIG(rr.wire);
+					if (sig === null)
+						continue;
+					signed = true;
+					if (inside(sig.signer) && (best === null ||
+					    sig.signer.length < best.length))
+						best = sig.signer;
+				}
+		if (best !== null || signed)
+			return best;
+		const r0 = recs[0];
+		if (r0.transport !== "tcp")
+			return null;
+		const s = z.servers.find((x) => x.name === r0.server);
+		const a = s?.addresses.find((x) => x.address === r0.address);
+		if (s === undefined || a === undefined)
+			return null;
+		for (let n = z.name.length + 1; n < cut.length; n++) {
+			const name = cut.slice(cut.length - n);
+			const [r] = await this.batch(z, s, a, [{ role: "parent",
+			    qname: name, qtype: T.SOA }]);
+			const m = r?.msg;
+			if (m !== undefined && m.header.aa && m.answer.some((rr) =>
+			    rr.type === T.SOA && sameName(ownerOf(rr), name)))
+				return name;
+		}
+		return null;
+	}
+
 	async walk(): Promise<void> {
 		const root = this.zone([], null);
 		for (const h of this.hints) {
@@ -763,6 +812,10 @@ class Audit {
 				    `servers of ${z.text} refer to different cuts: ` +
 				    list.map((x) => nameText(x.cut)).join(", "),
 				    list.flatMap((x) => x.recs));
+			const between = await this.cutBetween(z, list[0].cut,
+			    list[0].recs);
+			if (between !== null)
+				return this.hiddenChild(z, between, list[0].recs);
 			return this.child(z, list[0].cut, list[0].recs);
 		}
 		/* Look for a cut the answers reveal. */
@@ -960,6 +1013,13 @@ class Audit {
 				for (const t of types)
 					jobs[k].push({ role: "glue", qname: parseName(n.name),
 					    qtype: t });
+			/*
+			 * And the SOA, once: the name may be in a zone of its own
+			 * that z's servers also serve, as a0.nic.io. is in nic.io.,
+			 * not io. (see servedApart).
+			 */
+			jobs[(2 * i) % at.length].push({ role: "glue",
+			    qname: parseName(n.name), qtype: T.SOA });
 		});
 		await this.run(at.flatMap(({ s, a }, k) => jobs[k].length === 0 ?
 		    [] : [() => this.batch(z, s, a, jobs[k])]));
@@ -1168,7 +1228,7 @@ class Audit {
 	glueVsChild(z: Zone): void {
 		for (const r of this.recsOf(z, "glue")) {
 			const m = r.msg as Message;
-			if (!m.header.aa)
+			if (!m.header.aa || (r.qtype !== T.A && r.qtype !== T.AAAA))
 				continue;
 			const name = nameText(r.qname);
 			const s = z.servers.find((x) => x.name === name);
@@ -1359,7 +1419,8 @@ class Audit {
 			const mine = s.sigs.filter((x) => sameName(x.sig.signer,
 			    z.name));
 			if (mine.length === 0) {
-				if (s.sigs.length === 0 && r.transport === "tcp")
+				if (s.sigs.length === 0 && r.transport === "tcp" &&
+				    !this.servedApart(s.owner, z))
 					this.find("do-ignored", "error", z, `no RRSIG over ` +
 					    `${nameText(s.owner)} ${typeName(s.type)} from a ` +
 					    `server of a signed zone`, [r]);
@@ -1478,6 +1539,29 @@ class Audit {
 					await this.checkSigs(r, z, now);
 		}
 		this.leafState();
+	}
+
+	/*
+	 * Whether z's servers answer for name from a zone below z that the
+	 * walk did not pass through: the SOA they give for the name is
+	 * owned by a name under z. Its data is then that zone's, not z's,
+	 * and carries no RRSIG of z's; a0.nic.io. in nic.io., an unsigned
+	 * zone that io.'s servers also serve, is the usual case.
+	 */
+	servedApart(name: Name, z: Zone): boolean {
+		for (const r of this.recs) {
+			const m = r.msg;
+			if (r.zone !== z || r.role !== "glue" || r.qtype !== T.SOA ||
+			    m === undefined || !m.header.aa)
+				continue;
+			for (const rr of [...m.answer, ...m.authority]) {
+				const apex = ownerOf(rr);
+				if (rr.type === T.SOA && isSubdomain(apex, z.name) &&
+				    !sameName(apex, z.name) && isSubdomain(name, apex))
+					return true;
+			}
+		}
+		return false;
 	}
 
 	/* The DS RRset for z from its parent, with the RRSIGs checked. */

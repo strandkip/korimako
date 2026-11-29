@@ -314,6 +314,40 @@ test("HTTP: wrong method, path, type and body are refused", async () => {
 	    .error.code, -32601);
 });
 
+test("the front page is text for programs and HTML for browsers",
+    async () => {
+	const { t } = fake();
+	const get = (accept?: string) => handleRequest(new Request(
+	    "https://korimako.test/", accept === undefined ? {} :
+	    { headers: { accept } }), {}, t);
+	for (const accept of [undefined, "*/*", "text/plain",
+	    "text/markdown, text/html;q=0.9", "text/html, text/plain"]) {
+		const r = await get(accept);
+		assert.match(r.headers.get("content-type") ?? "", /^text\/plain/,
+		    String(accept));
+		assert.equal(r.headers.get("vary"), "Accept");
+		const body = await r.text();
+		assert.match(body, /POST \/mcp/);
+		assert.match(body, /120 requests a minute; 6 audits a minute/);
+		assert.match(body, /500 audits an hour/);
+	}
+	const browser = "text/html,application/xhtml+xml,application/xml;" +
+	    "q=0.9,*/*;q=0.8";
+	const r = await get(browser);
+	assert.match(r.headers.get("content-type") ?? "", /^text\/html/);
+	assert.equal(r.headers.get("vary"), "Accept");
+	assert.match(r.headers.get("content-security-policy") ?? "",
+	    /default-src 'none'/);
+	const html = await r.text();
+	assert.match(html, /<code class="endpoint">https:\/\/korimako\.test\/mcp</);
+	assert.match(html, /src="\/strandkip\.svg"/);
+	assert.doesNotMatch(html, /<script|https?:\/\/fonts\./);
+	const head = await handleRequest(new Request("https://korimako.test/",
+	    { method: "HEAD", headers: { accept: browser } }), {}, t);
+	assert.match(head.headers.get("content-type") ?? "", /^text\/html/);
+	assert.equal(await head.text(), "");
+});
+
 test("batches get one response per request", async () => {
 	const { t } = fake();
 	const res = await rpc(t, [

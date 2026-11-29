@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="106 6 112 112" width="112" height="112">
+  <g id="seagull">
+    <path d="M165 33 C176 33 184 39 186 47 C198 49 208 53 211 58 C208 62 200 62 196 60
+             C198 65 195 69 189 68 L183 60 C180 70 176 80 176 100 C176 122 168 142 148 154
+             C128 166 102 166 84 158 C70 152 60 150 52 150 C58 144 66 140 72 138
+             C70 124 76 104 92 86 C108 68 132 52 150 44 C154 37 159 33 165 33 Z"
+          fill="#EEF3F6" stroke="#2B4459" stroke-width="2.6" stroke-linejoin="round"/>
+    <path d="M166 60 C150 52 126 57 108 71 C90 85 79 104 83 122 C99 118 124 108 142 96
+             C158 86 168 72 166 60 Z" fill="#3F6079"/>
+    <path d="M101 116 C90 120 80 126 71 134 C82 132 95 130 106 126 C103 122 102 119 101 116 Z" fill="#2B4459"/>
+    <path d="M112 110 C103 114 93 120 85 128 C96 126 108 123 117 118 C115 115 114 112 112 110 Z" fill="#34516A"/>
+    <path d="M150 60 C133 69 114 81 100 98" fill="none" stroke="#5C7C93" stroke-width="1.8" stroke-linecap="round" opacity="0.6"/>
+    <path d="M186 47 C198 49 208 53 211 58 C208 62 200 62 196 60 C198 65 195 69 189 68 L183 60
+             C183 53 184 49 186 47 Z" fill="#FF7A5C" stroke="#E8593C" stroke-width="2.2" stroke-linejoin="round"/>
+    <circle cx="194" cy="62" r="2.4" fill="#E8593C"/>
+    <circle cx="176" cy="50" r="4" fill="#22323F"/>
+    <g fill="none" stroke="#FF7A5C" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M112 160 L108 196"/><path d="M128 158 L126 196"/>
+    </g>
+    <g fill="#FF7A5C" stroke="#E8593C" stroke-width="1.6" stroke-linejoin="round">
+      <path d="M108 196 L98 201 L108 199 L116 201 Z"/><path d="M126 196 L116 201 L126 199 L134 201 Z"/>
+    </g>
+
+    <!-- rustic straw hat (leather-brown prop palette), tipped forward to follow the
+         slope of the head; brim stays clear of the eye -->
+    <g transform="rotate(6 166 36)" stroke-linejoin="round" stroke-linecap="round">
+      <ellipse cx="166" cy="37" rx="33" ry="5.5" fill="#C2895A" stroke="#7E5128" stroke-width="2.2"/>  <!-- brim -->
+      <path d="M151 37 C150 23 156 14 167 14 C178 14 184 23 182 36 C172 39 160 39 151 37 Z"
+            fill="#C2895A" stroke="#7E5128" stroke-width="2.2"/>                                       <!-- crown -->
+      <path d="M153.5 21.5 C162 24 172 24 180.5 21.5 M151.6 26.5 C161 29 173 29 182.2 26.3"
+            fill="none" stroke="#A8703C" stroke-width="1.4"/>                                         <!-- straw weave -->
+      <path d="M151.4 31.5 C161 34 172 34 182.6 31" fill="none" stroke="#7E5128" stroke-width="4"/>   <!-- band -->
+    </g>
+
+    <!-- the herd, built from the core palette: a big robot being driven on ahead,
+         a smaller one at the bird's feet and one trailing behind. Each robot is
+         drawn with its feet at (0,0); the group transform places it. -->
+    <g transform="translate(196,201)">
+      <path d="M-6 -9 V-1 M6 -9 V-1" fill="none" stroke="#2B4459" stroke-width="3.2" stroke-linecap="round"/>  <!-- legs -->
+      <path d="M-10 -1 H-3 M3 -1 H10" fill="none" stroke="#2B4459" stroke-width="2.6" stroke-linecap="round"/> <!-- feet -->
+      <path d="M-11 -21 L-16 -13 M11 -21 L16 -13" fill="none" stroke="#2B4459" stroke-width="2.6" stroke-linecap="round"/> <!-- arms -->
+      <rect x="-11" y="-25" width="22" height="16" rx="3" fill="#EEF3F6" stroke="#2B4459" stroke-width="2.2"/> <!-- body -->
+      <circle cx="0" cy="-17" r="2.2" fill="#FF7A5C"/>                                                           <!-- power light -->
+      <path d="M0 -43 V-50" fill="none" stroke="#2B4459" stroke-width="2" stroke-linecap="round"/>                <!-- antenna -->
+      <circle cx="0" cy="-52" r="2.8" fill="#FF7A5C" stroke="#E8593C" stroke-width="1.2"/>
+      <rect x="-13" y="-43" width="26" height="17" rx="4" fill="#EEF3F6" stroke="#2B4459" stroke-width="2.2"/> <!-- head -->
+      <rect x="-9" y="-39" width="18" height="9" rx="3" fill="#3F6079"/>                                          <!-- visor -->
+      <circle cx="-4" cy="-34.5" r="1.9" fill="#FF7A5C"/><circle cx="4" cy="-34.5" r="1.9" fill="#FF7A5C"/>       <!-- eyes -->
+    </g>
+    <g transform="translate(70,201) scale(0.8)">
+      <path d="M-6 -9 V-1 M6 -9 V-1" fill="none" stroke="#2B4459" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M-10 -1 H-3 M3 -1 H10" fill="none" stroke="#2B4459" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M-11 -21 L-16 -13 M11 -21 L16 -13" fill="none" stroke="#2B4459" stroke-width="2.6" stroke-linecap="round"/>
+      <rect x="-11" y="-25" width="22" height="16" rx="3" fill="#EEF3F6" stroke="#2B4459" stroke-width="2.2"/>
+      <circle cx="0" cy="-17" r="2.2" fill="#FF7A5C"/>
+      <path d="M0 -43 V-50" fill="none" stroke="#2B4459" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="0" cy="-52" r="2.8" fill="#FF7A5C" stroke="#E8593C" stroke-width="1.2"/>
+      <rect x="-13" y="-43" width="26" height="17" rx="4" fill="#EEF3F6" stroke="#2B4459" stroke-width="2.2"/>
+      <rect x="-9" y="-39" width="18" height="9" rx="3" fill="#3F6079"/>
+      <circle cx="-4" cy="-34.5" r="1.9" fill="#FF7A5C"/><circle cx="4" cy="-34.5" r="1.9" fill="#FF7A5C"/>
+    </g>
+    <g transform="translate(158,201) scale(0.7)">
+      <path d="M-6 -9 V-1 M6 -9 V-1" fill="none" stroke="#2B4459" stroke-width="3.2" stroke-linecap="round"/>
+      <path d="M-10 -1 H-3 M3 -1 H10" fill="none" stroke="#2B4459" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M-11 -21 L-16 -13 M11 -21 L16 -13" fill="none" stroke="#2B4459" stroke-width="2.6" stroke-linecap="round"/>
+      <rect x="-11" y="-25" width="22" height="16" rx="3" fill="#EEF3F6" stroke="#2B4459" stroke-width="2.2"/>
+      <circle cx="0" cy="-17" r="2.2" fill="#FF7A5C"/>
+      <path d="M0 -43 V-50" fill="none" stroke="#2B4459" stroke-width="2" stroke-linecap="round"/>
+      <circle cx="0" cy="-52" r="2.8" fill="#FF7A5C" stroke="#E8593C" stroke-width="1.2"/>
+      <rect x="-13" y="-43" width="26" height="17" rx="4" fill="#EEF3F6" stroke="#2B4459" stroke-width="2.2"/>
+      <rect x="-9" y="-39" width="18" height="9" rx="3" fill="#3F6079"/>
+      <circle cx="-4" cy="-34.5" r="1.9" fill="#FF7A5C"/><circle cx="4" cy="-34.5" r="1.9" fill="#FF7A5C"/>
+    </g>
+  </g>
+  <!-- a robot from the herd, poking its head up at the bottom of the avatar and winking -->
+  <g transform="rotate(-10 195 118)" stroke="#2B4459" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M195 97 V89" fill="none" stroke-width="2.4"/>                                     <!-- antenna -->
+    <circle cx="195" cy="85.5" r="3.4" fill="#FF7A5C" stroke="#E8593C" stroke-width="1.4"/>
+    <rect x="179" y="97" width="32" height="30" rx="5" fill="#EEF3F6" stroke-width="2.6"/>      <!-- head -->
+    <rect x="183.5" y="102" width="23" height="12" rx="4" fill="#3F6079" stroke="none"/>        <!-- visor -->
+    <circle cx="189.5" cy="108" r="2.6" fill="#FF7A5C" stroke="none"/>                           <!-- open eye -->
+    <path d="M197.5 109 Q200.5 105 203.5 109" fill="none" stroke="#FF7A5C" stroke-width="2.2"/> <!-- winking eye -->
+  </g>
+</svg>

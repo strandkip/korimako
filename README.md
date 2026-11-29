@@ -98,6 +98,10 @@ Each client address may make 120 requests a minute. Connectors in
 claude.ai reach korimako from Anthropic's addresses, so everyone using
 it from there shares one allowance.
 
+The front page, `/`, answers in plain text to programs and as a web page
+to browsers, chosen by the `Accept` header. The page's icon, favicons and
+fonts are in `public/`, which Workers serves as static assets.
+
 ## Privacy and retention
 
 korimako keeps nothing. It does not log queries or answers, and Workers
@@ -131,6 +135,15 @@ the Cloudflare account to the GitHub Actions secrets. Every push to
 ISC; see [LICENSE](LICENSE). The code was written mostly with an AI
 model (Claude, by Anthropic), and it is not settled whether copyright
 applies to such code. Where it does, these are the terms.
+
+The ISC licence does not cover the Strandkip artwork in `public/`
+(`strandkip.svg`, `favicon.svg`, `favicon-32.png`,
+`apple-touch-icon.png`). That is all rights reserved: see
+[LICENSE.artwork](LICENSE.artwork). Do not use it without permission,
+and remove or replace it if you run korimako yourself. The artwork is
+copied unchanged from strandkip/private, `graphics/`. The Poppins fonts
+are subsets of the originals, under the SIL Open Font License in
+`public/Poppins-OFL.txt`.
 
 This repository follows the
 [Strandkip conventions](https://github.com/strandkip/conventions),
