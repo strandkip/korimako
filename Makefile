@@ -13,6 +13,11 @@
 # ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 # OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 #
+# Where any part of this software is not protected by copyright, the
+# author claims no rights in it, and anyone may use, copy, modify and
+# distribute it for any purpose without restriction. The disclaimer
+# above applies to it too.
+#
 # POSIX make. `make test` needs only Node.js 22.6 or later, no packages,
 # so that it runs on OpenBSD as well as Linux. The other targets need
 # `npm ci` first, which installs wrangler and TypeScript; wrangler's
