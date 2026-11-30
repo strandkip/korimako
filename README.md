@@ -144,14 +144,15 @@ the Cloudflare account to the GitHub Actions secrets. Every push to
 
 ## Licence
 
-ISC; see [LICENSE](LICENSE). The code was written mostly with an AI
+ISC; see [LICENCE](LICENCE). The code was written mostly with an AI
 model (Claude, by Anthropic), and it is not settled whether copyright
-applies to such code. Where it does, these are the terms.
+applies to such code. Where it does, these are the terms, and where it
+does not, nothing restricts its use: the end of LICENCE says so.
 
 The ISC licence does not cover the Strandkip artwork in `public/`
 (`strandkip.svg`, `favicon.svg`, `favicon-32.png`,
 `apple-touch-icon.png`). That is all rights reserved: see
-[LICENSE.artwork](LICENSE.artwork). Do not use it without permission,
+[LICENCE.artwork](LICENCE.artwork). Do not use it without permission,
 and remove or replace it if you run korimako yourself. The artwork is
 copied unchanged from strandkip/private, `graphics/`. The Poppins fonts
 are subsets of the originals, under the SIL Open Font License in
