@@ -146,7 +146,8 @@ the Cloudflare account to the GitHub Actions secrets. Every push to
 
 ISC; see [LICENSE](LICENSE). The code was written mostly with an AI
 model (Claude, by Anthropic), and it is not settled whether copyright
-applies to such code. Where it does, these are the terms.
+applies to such code. Where it does, these are the terms, and where it
+does not, nothing restricts its use: the end of LICENSE says so.
 
 The ISC licence does not cover the Strandkip artwork in `public/`
 (`strandkip.svg`, `favicon.svg`, `favicon-32.png`,
