@@ -27,7 +27,7 @@
  * made to misbehave.
  */
 
-import { addrBytes } from "../src/audit.ts";
+import { addrBytes } from "../src/reach.ts";
 import { nsec3Hash } from "../src/dnssec.ts";
 import { base32hex, keyTag, nameWire } from "../src/rdata.ts";
 import type { Transport } from "../src/query.ts";

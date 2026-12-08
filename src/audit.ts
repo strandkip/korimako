@@ -33,6 +33,7 @@
  * every address and the cuts above are sampled.
  */
 
+import { addrBytes, isCloudflare } from "./reach.ts";
 import { className, rcodeName, typeName, typeNumber } from "./constants.ts";
 import {
 	type DNSKEY, type DS, type Denial, type DenialKind, KeyCache,
@@ -45,7 +46,7 @@ import {
 } from "./dnssec.ts";
 import { RESOLVERS, type Transport, isIPv6 } from "./query.ts";
 import {
-	ALGORITHMS, ALGORITHMS_UPDATED, CLOUDFLARE_PREFIXES, DIGESTS,
+	ALGORITHMS, ALGORITHMS_UPDATED, DIGESTS,
 	DIGESTS_UPDATED, ROOT_HINTS, ROOT_HINTS_VERSION, TRUST_ANCHORS,
 } from "./registry.ts";
 import {
@@ -195,41 +196,6 @@ class Budget {
 	}
 }
 
-function parsePrefix(p: string): { bytes: Uint8Array; len: number } {
-	const [a, l] = p.split("/");
-	return { bytes: addrBytes(a), len: Number(l) };
-}
-
-export function addrBytes(a: string): Uint8Array {
-	if (!a.includes(":"))
-		return Uint8Array.from(a.split(".").map(Number));
-	const [h, t] = a.split("::");
-	const g = (s: string | undefined) => s ? s.split(":")
-	    .map((x) => parseInt(x, 16)) : [];
-	const head = g(h), tail = g(t);
-	const groups = t === undefined ? head : [...head,
-	    ...Array(8 - head.length - tail.length).fill(0), ...tail];
-	const out = new Uint8Array(16);
-	groups.forEach((v, i) => {
-		out[2 * i] = v >> 8;
-		out[2 * i + 1] = v & 0xff;
-	});
-	return out;
-}
-
-function inPrefix(a: Uint8Array, p: { bytes: Uint8Array; len: number }):
-    boolean {
-	if (a.length !== p.bytes.length)
-		return false;
-	for (let i = 0; i < p.len; i++) {
-		const bit = 0x80 >> (i % 8);
-		if ((a[i >> 3] & bit) !== (p.bytes[i >> 3] & bit))
-			return false;
-	}
-	return true;
-}
-
-const CF = CLOUDFLARE_PREFIXES.map(parsePrefix);
 
 /*
  * How a Worker's connect() fails for an address it may not reach: at
@@ -239,11 +205,6 @@ const REFUSED_MS = 100;
 
 function refusedHere(error: string): boolean {
 	return /stream was cancelled|network connection lost/i.test(error);
-}
-
-export function isCloudflare(address: string): boolean {
-	const b = addrBytes(address);
-	return CF.some((p) => inPrefix(b, p));
 }
 
 function key(owner: Name, type: number): string {

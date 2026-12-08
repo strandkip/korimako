@@ -55,6 +55,8 @@ QUIC is possible from a Worker, so there is no DoQ or DoH over HTTP/3. A
 Worker also cannot open TCP to Cloudflare's own addresses, so neither
 `server: 1.1.1.1` nor any Cloudflare-hosted name server
 (`*.ns.cloudflare.com`) can be asked directly; use a resolver instead.
+When a connection to any other address fails before it opens, the error
+says that nothing there accepted a TCP connection on that port.
 
 Zone transfers are not supported.
 
