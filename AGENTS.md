@@ -26,6 +26,9 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
 - `src/net.ts`: the Workers transport, `fetch` for DoH and `connect`
   for TCP and TLS. It is the only file that imports
   `cloudflare:sockets`, so the tests never load it.
+- `src/reach.ts`: what a Worker can reach: Cloudflare's prefixes, and
+  the errors for a connection that fails, kept out of `net.ts` so that
+  the tests can check them.
 - `src/audit.ts`: `dns_audit`, the delegation audit: the walk, the
   query budget, the findings and their text.
 - `src/dnssec.ts`: DNSSEC validation with WebCrypto, and NSEC and
@@ -51,6 +54,12 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   a random ID and the response is checked against it.
 - DoH to a user-given URL is held to https on port 443 with no
   credentials, so the tool cannot be turned into a web proxy.
+- When `connect()` fails, the runtime's words ("Stream was cancelled",
+  "Network connection lost") do not say whether nothing listened or
+  the address is one a Worker may not reach, so the error goes by the
+  address: Cloudflare's prefixes get the Cloudflare explanation, the E
+  and F root servers theirs, and anything else is told that nothing
+  accepted the connection.
 - A Worker cannot reach Cloudflare's own addresses over `connect()`,
   name servers of Cloudflare-hosted zones included, and cannot send
   UDP at all.

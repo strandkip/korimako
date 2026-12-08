@@ -23,24 +23,9 @@
 
 import { connect } from "cloudflare:sockets";
 import type { Transport } from "./query.ts";
-
-export class NetError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "NetError";
-	}
-}
+import { NetError, failed, timedOut } from "./reach.ts";
 
 const MAX_MESSAGE = 65535;
-
-/*
- * connect() refuses Cloudflare's own addresses, which include the name
- * servers of every zone hosted on Cloudflare, and says only "Stream
- * was cancelled" or similar.
- */
-const HINT = "Workers cannot open TCP connections to Cloudflare's own " +
-    "addresses, which include Cloudflare-hosted name servers; ask " +
-    "through a resolver instead";
 
 async function doh(url: string, query: Uint8Array, timeoutMs: number):
     Promise<Uint8Array> {
@@ -78,7 +63,10 @@ async function stream(address: string, port: number, query: Uint8Array,
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const socket = connect({ hostname, port },
 	    { secureTransport: secure ? "on" : "off", allowHalfOpen: false });
+	let open = false;
 	const work = (async () => {
+		await socket.opened;
+		open = true;
 		const framed = new Uint8Array(query.length + 2);
 		framed[0] = query.length >> 8;
 		framed[1] = query.length & 0xff;
@@ -108,8 +96,7 @@ async function stream(address: string, port: number, query: Uint8Array,
 		}
 	})();
 	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new NetError(
-		    `no answer from ${where} within ${timeoutMs} ms`)),
+		timer = setTimeout(() => reject(timedOut(where, timeoutMs, open)),
 		    timeoutMs);
 	});
 	try {
@@ -117,11 +104,7 @@ async function stream(address: string, port: number, query: Uint8Array,
 	} catch (e) {
 		if (e instanceof NetError)
 			throw e;
-		/* "Stream was cancelled." already ends in a full stop. */
-		const msg = (e instanceof Error ? e.message : String(e))
-		    .replace(/^jsg\.Error: /, "").replace(/\.$/, "");
-		throw new NetError(`${secure ? "TLS" : "TCP"} to ${where} ` +
-		    `failed: ${msg}. ` + HINT);
+		throw failed(e, secure, address, port, where, open);
 	} finally {
 		clearTimeout(timer);
 		work.catch(() => {});
@@ -148,7 +131,10 @@ async function pipelined(address: string, port: number,
 	const socket = connect({ hostname, port },
 	    { secureTransport: "off", allowHalfOpen: false });
 	let failure: Error | null = null;
+	let open = false;
 	const work = (async () => {
+		await socket.opened;
+		open = true;
 		let n = 0;
 		for (const q of queries)
 			n += q.length + 2;
@@ -193,16 +179,14 @@ async function pipelined(address: string, port: number,
 		}
 	})();
 	const timeout = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new NetError(
-		    `no answer from ${where} within ${timeoutMs} ms`)),
+		timer = setTimeout(() => reject(timedOut(where, timeoutMs, open)),
 		    timeoutMs);
 	});
 	try {
 		await Promise.race([work, timeout]);
 	} catch (e) {
-		failure = e instanceof NetError ? e : new NetError(
-		    `TCP to ${where} failed: ` + (e instanceof Error ?
-		    e.message : String(e)).replace(/^jsg\.Error: /, ""));
+		failure = e instanceof NetError ? e :
+		    failed(e, false, address, port, where, open);
 	} finally {
 		clearTimeout(timer);
 		work.catch(() => {});
