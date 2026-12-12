@@ -474,10 +474,18 @@ export function decodeMessage(buf: Uint8Array): Message {
 			warnings.push(`OPT record owner is ${rr.name}, not the root`);
 		const options: EdnsOption[] = [];
 		const o = new Reader(raw);
-		while (o.left() > 0) {
-			const code = o.u16();
-			const len = o.u16();
-			options.push({ code, data: o.bytes(len) });
+		/* Malformed options spoil the options, not the message. */
+		try {
+			while (o.left() > 0) {
+				const code = o.u16();
+				const len = o.u16();
+				options.push({ code, data: o.bytes(len) });
+			}
+		} catch (e) {
+			if (!(e instanceof DnsParseError))
+				throw e;
+			warnings.push("the OPT record's options run past its " +
+			    "RDATA; the rest are ignored");
 		}
 		const flags = rr.ttl & 0xffff;
 		edns = {

@@ -220,7 +220,10 @@ function nsidText(m: Message): string | undefined {
 	const o = m.edns?.options.find((x) => x.code === 3);
 	if (o === undefined || o.data.length === 0)
 		return undefined;
-	const t = String.fromCharCode(...o.data);
+	/* Not spread into one call: an NSID can be 65535 octets. */
+	let t = "";
+	for (const c of o.data)
+		t += String.fromCharCode(c);
 	return /^[\x20-\x7e]*$/.test(t) ? t : hex(o.data);
 }
 
@@ -2427,9 +2430,12 @@ function int(v: unknown, name: string, dflt: number, max: number): number {
 	return v;
 }
 
-export async function runAudit(t: Transport, args: AuditArgs,
-    opts: AuditOptions = {}): Promise<AuditResult> {
-	const limits = { ...LIMITS, ...opts.limits };
+/*
+ * The arguments, checked, so that a caller can refuse bad ones before
+ * spending anything on them. Throws DnsInputError.
+ */
+export function auditArgs(args: AuditArgs,
+    limits: typeof LIMITS = LIMITS) {
 	if (typeof args.name !== "string")
 		throw new DnsInputError("name is required");
 	const qname = parseName(args.name);
@@ -2455,7 +2461,16 @@ export async function runAudit(t: Transport, args: AuditArgs,
 	    limits.queriesMax);
 	const timeMs = int(args.time_limit_ms, "time_limit_ms", limits.timeMs,
 	    limits.timeMaxMs);
-	const a = new Audit(t, qname, qtype, args.thorough === true, families,
+	return { qname, qtype, thorough: args.thorough === true, families,
+	    maxQueries, timeMs };
+}
+
+export async function runAudit(t: Transport, args: AuditArgs,
+    opts: AuditOptions = {}): Promise<AuditResult> {
+	const limits = { ...LIMITS, ...opts.limits };
+	const { qname, qtype, thorough, families, maxQueries, timeMs } =
+	    auditArgs(args, limits);
+	const a = new Audit(t, qname, qtype, thorough, families,
 	    limits, maxQueries, timeMs);
 	if (opts.hints)
 		a.hints = opts.hints;

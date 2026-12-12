@@ -27,7 +27,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { handleRequest } from "../src/app.ts";
-import { PROTOCOL_VERSIONS } from "../src/mcp.ts";
+import { PROTOCOL_VERSIONS, handleRpc } from "../src/mcp.ts";
 import type { Transport } from "../src/query.ts";
 
 interface Sent { how: "doh" | "tcp" | "tls"; to: string; port?: number;
@@ -268,6 +268,37 @@ test("bad arguments are tool errors, not protocol errors", async () => {
 		assert.equal(r.isError, true, JSON.stringify(args));
 		assert.match(r.text, re, JSON.stringify(args));
 	}
+	assert.equal(sent.length, 0);
+});
+
+test("a host and port is a DoH server, not a URL scheme", async () => {
+	const { t, sent } = fake();
+	const r = await call(t, { name: "example.com",
+	    server: "dns.example:443", transport: "https" });
+	assert.equal(r.isError, false, r.text);
+	assert.equal(sent[0].to, "https://dns.example/dns-query");
+	const bad = await call(t, { name: "example.com",
+	    server: "dns.example:8443", transport: "https" });
+	assert.equal(bad.isError, true);
+	assert.match(bad.text, /port 443/);
+});
+
+test("an audit's arguments are checked before an admission is spent",
+    async () => {
+	const { t, sent } = fake();
+	let admitted = 0;
+	const ctx = { admitAudit: async () => { admitted++; return null; } };
+	for (const args of [{ name: "example.com", max_queries: 1e9 },
+	    { name: "example.com", type: "AXFR" },
+	    { name: "example.com", families: ["ipv5"] },
+	    { name: "example.com", time_limit_ms: -1 },
+	    { name: "example.com", thorough: "yes" }]) {
+		const j = await handleRpc(t, { jsonrpc: "2.0", id: 1,
+		    method: "tools/call", params: { name: "dns_audit",
+		    arguments: args } }, ctx) as { result: { isError: boolean } };
+		assert.equal(j.result.isError, true, JSON.stringify(args));
+	}
+	assert.equal(admitted, 0);
 	assert.equal(sent.length, 0);
 });
 
