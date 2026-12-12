@@ -339,7 +339,10 @@ export function ednsOption(code: number, data: Uint8Array): {
 	switch (code) {
 	case 3: {		/* NSID */
 		o.hex = hex(data);
-		const t = String.fromCharCode(...data);
+		/* Not spread into one call: an NSID can be 65535 octets. */
+		let t = "";
+		for (const c of data)
+			t += String.fromCharCode(c);
 		if (/^[\x20-\x7e]*$/.test(t))
 			o.text = t;
 		break;

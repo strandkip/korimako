@@ -154,6 +154,16 @@ test("RDATA that does not fit its type is flagged, not fatal", () => {
 	assert.match(n.answer[0].malformed ?? "", /left over/);
 });
 
+test("malformed EDNS options give a warning, not a failure", () => {
+	/* NSID "ab", then an option whose length runs past the RDATA. */
+	const m = decodeMessage(bytes("000081800000000000000001" +
+	    "00" + "0029" + "04d0" + "00000000" + "000c" + "000300026162" +
+	    "000a00080102"));
+	assert.ok(m.edns);
+	assert.deepEqual(m.edns.options.map((o) => o.code), [3]);
+	assert.match(m.warnings.join(), /run past its RDATA/);
+});
+
 test("trailing data and a second OPT record give warnings", () => {
 	const m = decodeMessage(bytes("000081800000000000000002" +
 	    "00002904d0000000000000" + "00002904d0000000000000" + "ff"));

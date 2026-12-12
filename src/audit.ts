@@ -220,7 +220,10 @@ function nsidText(m: Message): string | undefined {
 	const o = m.edns?.options.find((x) => x.code === 3);
 	if (o === undefined || o.data.length === 0)
 		return undefined;
-	const t = String.fromCharCode(...o.data);
+	/* Not spread into one call: an NSID can be 65535 octets. */
+	let t = "";
+	for (const c of o.data)
+		t += String.fromCharCode(c);
 	return /^[\x20-\x7e]*$/.test(t) ? t : hex(o.data);
 }
 
