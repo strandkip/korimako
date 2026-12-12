@@ -2427,9 +2427,12 @@ function int(v: unknown, name: string, dflt: number, max: number): number {
 	return v;
 }
 
-export async function runAudit(t: Transport, args: AuditArgs,
-    opts: AuditOptions = {}): Promise<AuditResult> {
-	const limits = { ...LIMITS, ...opts.limits };
+/*
+ * The arguments, checked, so that a caller can refuse bad ones before
+ * spending anything on them. Throws DnsInputError.
+ */
+export function auditArgs(args: AuditArgs,
+    limits: typeof LIMITS = LIMITS) {
 	if (typeof args.name !== "string")
 		throw new DnsInputError("name is required");
 	const qname = parseName(args.name);
@@ -2455,7 +2458,16 @@ export async function runAudit(t: Transport, args: AuditArgs,
 	    limits.queriesMax);
 	const timeMs = int(args.time_limit_ms, "time_limit_ms", limits.timeMs,
 	    limits.timeMaxMs);
-	const a = new Audit(t, qname, qtype, args.thorough === true, families,
+	return { qname, qtype, thorough: args.thorough === true, families,
+	    maxQueries, timeMs };
+}
+
+export async function runAudit(t: Transport, args: AuditArgs,
+    opts: AuditOptions = {}): Promise<AuditResult> {
+	const limits = { ...LIMITS, ...opts.limits };
+	const { qname, qtype, thorough, families, maxQueries, timeMs } =
+	    auditArgs(args, limits);
+	const a = new Audit(t, qname, qtype, thorough, families,
 	    limits, maxQueries, timeMs);
 	if (opts.hints)
 		a.hints = opts.hints;

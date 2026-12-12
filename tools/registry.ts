@@ -233,9 +233,10 @@ async function main(): Promise<void> {
 	    "Delegation");
 	const ta = anchors(anc);
 	const h = hints(hin);
-	const lic = (await import("node:fs")).readFileSync(
-	    new URL("../src/query.ts", import.meta.url), "utf8")
-	    .split("\n").slice(0, 15).join("\n");
+	/* query.ts's licence header, to the end of its comment. */
+	const src = (await import("node:fs")).readFileSync(
+	    new URL("../src/query.ts", import.meta.url), "utf8").split("\n");
+	const lic = src.slice(0, src.indexOf(" */") + 1).join("\n");
 	process.stdout.write(`${lic}
 
 /*

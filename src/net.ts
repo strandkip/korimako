@@ -38,6 +38,11 @@ async function doh(url: string, query: Uint8Array, timeoutMs: number):
 				"accept": "application/dns-message",
 			},
 			body: query,
+			/*
+			 * A redirect is an answer, not to be followed: the URL was
+			 * held to https on port 443, and where it points may not be.
+			 */
+			redirect: "manual",
 			signal: AbortSignal.timeout(timeoutMs),
 		});
 	} catch (e) {

@@ -25,7 +25,7 @@
  * no server-sent events, no state kept between requests.
  */
 
-import { LIMITS, auditText, compact, runAudit } from "./audit.ts";
+import { LIMITS, auditArgs, auditText, compact, runAudit } from "./audit.ts";
 import { digText } from "./present.ts";
 import { RESOLVERS, type Transport, runQuery, toJSON } from "./query.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
@@ -273,8 +273,7 @@ async function callAudit(t: Transport, args: { [k: string]: unknown },
 	try {
 		const r = await (async () => {
 			/* Check the arguments before spending an admission. */
-			if (typeof args.name !== "string")
-				throw new DnsInputError("name is required");
+			auditArgs(rest);
 			const refused = ctx.admitAudit ? await ctx.admitAudit() :
 			    null;
 			if (refused !== null)

@@ -147,7 +147,13 @@ function str(v: unknown, name: string): string | undefined {
  */
 export function dohURL(server: string): string {
 	let s = server.trim();
-	if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
+	/*
+	 * A host and port, such as dns.example:443, would parse as a URL
+	 * whose scheme is the host name.
+	 */
+	if (/^[^/:]+:[0-9]+$/.test(s))
+		s = `https://${s}/dns-query`;
+	else if (!/^[a-z][a-z0-9+.-]*:/i.test(s)) {
 		if (isIPv6(s))
 			s = `[${s}]`;
 		s = `https://${s}/dns-query`;
