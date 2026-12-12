@@ -90,3 +90,10 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
 
 CI (`.github/workflows/ci.yml`) runs `make check` on every pull request
 and push, and deploys `main` with wrangler when the tests pass.
+
+## Review
+
+`.github/workflows/review.yml` has Lumo review each pull request once,
+when it is opened or marked ready, as strandkip/conventions decision
+0011 describes. Check each finding against the code and answer it by
+number before changing anything; add the label `review` to ask again.
