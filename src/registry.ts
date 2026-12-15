@@ -37,7 +37,7 @@ export interface Policy {
 }
 
 /* DNS Security Algorithm Numbers, https://www.iana.org/assignments/dns-sec-alg-numbers/dns-sec-alg-numbers.xml */
-export const ALGORITHMS_UPDATED = "2026-08-10";
+export const ALGORITHMS_UPDATED = "2026-12-03";
 export const ALGORITHMS: { [n: number]: Policy } = {
 	1: { name: "RSAMD5", use: ["MUST NOT","MUST NOT"], implement: ["MUST NOT","MUST NOT"] },
 	3: { name: "DSA", use: ["MUST NOT","MUST NOT"], implement: ["MUST NOT","MUST NOT"] },
@@ -53,6 +53,7 @@ export const ALGORITHMS: { [n: number]: Policy } = {
 	16: { name: "ED448", use: ["MAY","RECOMMENDED"], implement: ["MAY","RECOMMENDED"] },
 	17: { name: "SM2SM3", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
 	18: { name: "MLDSA44", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
+	19: { name: "MTLMLDSA44", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
 	23: { name: "ECC-GOST12", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
 	253: { name: "PRIVATEDNS", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
 	254: { name: "PRIVATEOID", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
