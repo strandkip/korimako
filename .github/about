@@ -1,0 +1,17 @@
+# What this repository is and where it stands, for its GitHub
+# description and topics and for https://github.com/strandkip. Keep it
+# true: change it in the same pull request as the work that changes it.
+# The keys are described in tools/profile in strandkip/conventions.
+rank: 70
+description: A remote MCP server that makes DNS queries, and audits delegations, for agents that cannot send DNS packets themselves.
+state: live
+homepage: https://korimako.mcp.strandkip.nl/mcp
+note: For your robotic delight.
+agents: DNS queries for agents that cannot send DNS packets (no port 53,
+agents: DoH blocked). A remote MCP server with two tools: `dns_query`,
+agents: which works like dig, and `dns_audit`, which checks a delegation
+agents: from the root down, every server at every address, including
+agents: DNSSEC. Streamable HTTP, no authentication, rate limited per
+agents: client address. It keeps no logs of queries or answers. A person
+agents: adds it to an MCP client as a custom connector; you cannot add it
+agents: yourself.
