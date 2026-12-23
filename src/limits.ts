@@ -28,6 +28,12 @@
 /* Requests to /mcp per client address, per minute (LIMITER). */
 export const REQUESTS_PER_MINUTE = 120;
 
+/*
+ * Messages in one JSON-RPC batch. Each counts as a request against
+ * REQUESTS_PER_MINUTE.
+ */
+export const BATCH_MAX = 20;
+
 /* dns_audit calls per client address, per minute (AUDIT_LIMITER). */
 export const AUDITS_PER_MINUTE = 6;
 

@@ -21,13 +21,16 @@
 
 /* HTTP routing, rate limiting and the request body limit. */
 
-import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE } from "./limits.ts";
+import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX } from
+    "./limits.ts";
 import { VERSION, handleRpc } from "./mcp.ts";
 import { aboutHtml, aboutText, wantsHtml } from "./page.ts";
 import type { Transport } from "./query.ts";
 
 interface RateLimit {
-	limit(o: { key: string }): Promise<{ success: boolean }>;
+	/* delta is what the call counts as; 1 if it is left out. */
+	limit(o: { key: string; delta?: number }):
+	    Promise<{ success: boolean }>;
 }
 
 export interface Env {
@@ -94,13 +97,17 @@ export async function handleRequest(req: Request, env: Env,
 		    headers: { allow: "POST" } });
 
 	const key = req.headers.get("cf-connecting-ip") ?? "unknown";
-	if (env.LIMITER) {
-		const { success } = await env.LIMITER.limit({ key });
-		if (!success)
-			return rpcError(429, -32000,
-			    "rate limit exceeded; try again in a minute",
-			    { "retry-after": "60" });
-	}
+	const limited = async (delta: number): Promise<Response | null> => {
+		if (!env.LIMITER ||
+		    (await env.LIMITER.limit({ key, delta })).success)
+			return null;
+		return rpcError(429, -32000,
+		    "rate limit exceeded; try again in a minute",
+		    { "retry-after": "60" });
+	};
+	const refused = await limited(1);
+	if (refused !== null)
+		return refused;
 
 	const ct = (req.headers.get("content-type") ?? "").toLowerCase();
 	if (!ct.startsWith("application/json"))
@@ -116,6 +123,19 @@ export async function handleRequest(req: Request, env: Env,
 		body = JSON.parse(text);
 	} catch {
 		return rpcError(400, -32700, "parse error");
+	}
+	/*
+	 * A batch counts as its messages, not as one request, or it would
+	 * be a way round the limit. The first was counted above, before
+	 * the body was read.
+	 */
+	if (Array.isArray(body) && body.length > 1) {
+		if (body.length > BATCH_MAX)
+			return rpcError(400, -32600,
+			    `at most ${BATCH_MAX} messages in a batch`);
+		const over = await limited(body.length - 1);
+		if (over !== null)
+			return over;
 	}
 	/*
 	 * Each audit is admitted on its own: at most one per request, so a

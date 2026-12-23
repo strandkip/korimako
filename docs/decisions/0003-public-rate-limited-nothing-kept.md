@@ -24,6 +24,17 @@ nothing satisfies the conventions' retention rule (0005) in the simplest
 way, and leaves nothing to leak. The account it runs on is a
 non-commercial Cloudflare account, hence no adverts or payments.
 
+## Batches
+
+Added 23 December 2026: a JSON-RPC batch, which MCP's 2025-03-26 revision
+allows, counted as one request however many queries it held, so one
+address could send hundreds of times the limit. Each message in a batch
+now counts as a request, and a batch holds at most 20. The first is
+counted before the body is read, so a request that is then refused still
+counts as one. The rest are charged through the binding's `delta`, which
+the tests imitate from Cloudflare's documentation: a call is allowed
+while the count is below the limit, even if `delta` takes it past.
+
 ## Open
 
 - claude.ai connectors all come from Anthropic's addresses, so they

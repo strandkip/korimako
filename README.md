@@ -102,7 +102,8 @@ Add `https://korimako.mcp.strandkip.nl/mcp` as a custom
 connector in your MCP client. In claude.ai that is under Settings,
 Connectors, Add custom connector. There is no authentication.
 
-Each client address may make 120 requests a minute. Connectors in
+Each client address may make 120 requests a minute. A JSON-RPC batch
+may hold 20 messages, and each counts as a request. Connectors in
 claude.ai reach korimako from Anthropic's addresses, so everyone using
 it from there shares one allowance.
 

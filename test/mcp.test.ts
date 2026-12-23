@@ -399,6 +399,55 @@ test("batches get one response per request", async () => {
 	assert.deepEqual(j.map((x) => x.id), [1, 2]);
 });
 
+test("every message in a batch counts against the rate limit", async () => {
+	/* Counts as Workers' own limiter does: allowed while below. */
+	const limiter = (limit: number) => {
+		const l = { used: 0, async limit(o: { key: string;
+		    delta?: number }) {
+			if (l.used >= limit)
+				return { success: false };
+			l.used += o.delta ?? 1;
+			return { success: true };
+		} };
+		return l;
+	};
+	const { t, sent } = fake();
+	const post = (n: number, LIMITER: ReturnType<typeof limiter>) =>
+	    handleRequest(new Request("https://k.test/mcp", { method: "POST",
+	    headers: { "content-type": "application/json" },
+	    body: JSON.stringify(Array.from({ length: n }, (_, id) =>
+	    ({ jsonrpc: "2.0", id, method: "tools/call", params: {
+	    name: "dns_query", arguments: { name: "example.com" } } }))) }),
+	    { LIMITER }, t);
+
+	const l = limiter(120);
+	assert.equal((await post(1, l)).status, 200);
+	assert.equal(l.used, 1);
+	assert.equal((await post(20, l)).status, 200);
+	assert.equal(l.used, 21);
+
+	/* An empty batch is an error, and counts as one request. */
+	const empty = await post(0, l);
+	assert.equal(((await empty.json()) as { error: { code: number } })
+	    .error.code, -32600);
+	assert.equal(l.used, 22);
+
+	/* Too long a batch is refused whole, and makes no queries. */
+	const before = sent.length;
+	const l21 = limiter(120);
+	const long = await post(21, l21);
+	/* It still counts as one request, counted before it was read. */
+	assert.equal(l21.used, 1);
+	assert.equal(long.status, 400);
+	assert.match(await long.text(), /at most 20 messages in a batch/);
+
+	/* So is one whose client has nothing left after its first. */
+	const spent = await post(2, limiter(1));
+	assert.equal(spent.status, 429);
+	assert.equal(spent.headers.get("retry-after"), "60");
+	assert.equal(sent.length, before);
+});
+
 test("the rate limiter is asked per client address", async () => {
 	const { t } = fake();
 	const keys: string[] = [];
