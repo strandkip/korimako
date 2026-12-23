@@ -426,9 +426,18 @@ test("every message in a batch counts against the rate limit", async () => {
 	assert.equal((await post(20, l)).status, 200);
 	assert.equal(l.used, 21);
 
+	/* An empty batch is an error, and counts as one request. */
+	const empty = await post(0, l);
+	assert.equal(((await empty.json()) as { error: { code: number } })
+	    .error.code, -32600);
+	assert.equal(l.used, 22);
+
 	/* Too long a batch is refused whole, and makes no queries. */
 	const before = sent.length;
-	const long = await post(21, limiter(120));
+	const l21 = limiter(120);
+	const long = await post(21, l21);
+	/* It still counts as one request, counted before it was read. */
+	assert.equal(l21.used, 1);
 	assert.equal(long.status, 400);
 	assert.match(await long.text(), /at most 20 messages in a batch/);
 
