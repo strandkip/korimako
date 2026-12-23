@@ -26,7 +26,7 @@
  * Poppins. Nothing is loaded from anywhere else, and there is no script.
  */
 
-import { AUDITS_PER_MINUTE, AUDITS_PER_HOUR, REQUESTS_PER_MINUTE }
+import { AUDITS_PER_MINUTE, AUDITS_PER_HOUR, MANY, REQUESTS_PER_MINUTE }
     from "./limits.ts";
 
 const SOURCE = "https://github.com/strandkip/korimako";
@@ -47,12 +47,18 @@ Tools:
   dns_query  one query, like dig: any type and class, the DO, CD and
              RD bits, NSID, EDNS; to a public validating resolver over
              DoH, or straight to a name server over TCP, DoT or DoH
+  dns_query_many
+             a list of names, up to ${MANY.questions} questions a call, asked
+             of a public validating resolver; if a limit stops it, the
+             answers so far, what is left and when to ask again
   dns_audit  a delegation audit from the root down: every server at
              every address, DNSSEC validated from the root trust
              anchor, algorithm policy from the IANA registries
 
-Limits, per client address: ${REQUESTS_PER_MINUTE} requests a minute; ${AUDITS_PER_MINUTE} audits a minute.
-Limits, for the whole service: ${AUDITS_PER_HOUR} audits an hour.
+Limits, per client address: ${REQUESTS_PER_MINUTE} requests a minute; ${AUDITS_PER_MINUTE} audits a minute;
+${MANY.perMinute} dns_query_many questions a minute.
+Limits, for the whole service: ${AUDITS_PER_HOUR} audits an hour; ${MANY.perHour}
+dns_query_many questions an hour.
 Privacy: nothing about the queries is logged or kept.
 
 Caveats: one vantage point; TCP only, because Workers cannot send UDP;
@@ -174,6 +180,12 @@ to a name server over TCP, DoT or DoH, and the whole response comes
 back.</p>
 </div>
 <div class="tool">
+<h3><code>dns_query_many</code></h3>
+<p>A list of names in one call, up to ${MANY.questions} questions, asked of a
+public validating resolver. If a limit stops it early, you get the answers
+so far, what is left, and when to ask again.</p>
+</div>
+<div class="tool">
 <h3><code>dns_audit</code></h3>
 <p>Walks a delegation from the root down, asking every server at every
 address. It validates DNSSEC from the root trust anchor, takes its
@@ -186,6 +198,7 @@ inconsistent.</p>
 <ul>
 <li>${REQUESTS_PER_MINUTE} requests a minute, and ${AUDITS_PER_MINUTE} audits a minute, per client address.</li>
 <li>${AUDITS_PER_HOUR} audits an hour for the whole service.</li>
+<li>For <code>dns_query_many</code>, ${MANY.perMinute} questions a minute per client address, and ${MANY.perHour} an hour for the whole service.</li>
 <li>Nothing about the queries is logged or kept.</li>
 </ul>
 <p class="small">One vantage point, and TCP only, because Workers cannot

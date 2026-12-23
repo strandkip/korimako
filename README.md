@@ -14,7 +14,7 @@ answer.
 
 ## What it does
 
-It offers two tools. `dns_query` works like `dig`:
+It offers three tools. `dns_query` works like `dig`:
 
 | Argument   | Default      | Meaning |
 |------------|--------------|---------|
@@ -60,6 +60,35 @@ says that nothing there accepted a TCP connection on that port.
 
 Zone transfers are not supported.
 
+## Lists of names
+
+`dns_query_many` looks up a list of names in one call, instead of one
+call for each. It asks for every type at every name, up to 200 questions
+a call, six at a time.
+
+| Argument   | Default      | Meaning |
+|------------|--------------|---------|
+| `names`    | (required)   | The names to look up. Duplicates are asked once. |
+| `types`    | `["A"]`      | The types to ask for at each name. |
+| `resolver` | `cloudflare` | `cloudflare`, `google` or `quad9`, asked over DoH. |
+| `dnssec`   | `false`      | Set DO, to get RRSIGs too. |
+| `cd`       | `false`      | Set CD (checking disabled). |
+| `format`   | `text`       | `text` or `json`. |
+
+For each question it gives the RCODE, whether AD was set, any Extended
+DNS Error, and the answer records. A question that fails does not stop
+the rest. Lists go to public resolvers only; to ask a server of your
+choosing, or to see a whole message, use `dns_query`.
+
+The limits count questions, not calls: 400 a minute for each client
+address, and 20,000 an hour for the whole service. A call also starts no
+question after 25 seconds, and gives at most 50,000 characters of
+answers. When any of these stops a list early, the reply still has the
+answers so far. It starts by saying how many questions are left, how long
+to wait and about how long the rest should take, and ends with the
+arguments for the next call. See
+[decision 0006](docs/decisions/0006-lists-of-names.md).
+
 ## The audit
 
 `dns_audit` checks a delegation from the root down to a name. At every
@@ -93,7 +122,7 @@ response.
 Name servers on Cloudflare's addresses cannot be reached from a
 Worker; those zones are asked through 1.1.1.1 and marked as not
 authoritative. Audits are limited to six a minute per client, one per
-request, and 500 an hour for the whole service. See
+request (or one `dns_query_many`), and 500 an hour for the whole service. See
 [decision 0005](docs/decisions/0005-dns-audit.md).
 
 ## Using it
@@ -119,8 +148,11 @@ or send e-mail to jabley@strandkip.nl. The front page says the same.
 
 ## Privacy and retention
 
-korimako keeps nothing. It does not log queries or answers, and Workers
-Logs are turned off in `wrangler.jsonc`. Cloudflare keeps its usual
+korimako keeps no queries and no answers. It does not log them, and
+Workers Logs are turned off in `wrangler.jsonc`. To hold
+`dns_query_many` to its limit, it holds the client's address and a count
+in memory until the minute ends, and never stores them. The only things
+stored are two counts for the current hour: audits, and questions. Cloudflare keeps its usual
 request metrics for the account, which korimako cannot change. The
 resolver or server asked sees the query and the address of the
 Cloudflare data centre it came from.

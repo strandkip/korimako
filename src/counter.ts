@@ -21,13 +21,16 @@
 
 
 /*
- * The service-wide dns_audit counter: one Durable Object, one fixed
- * hourly window, holding the hour and a count and nothing else. Like
- * net.ts, this is the only file that imports its runtime module, so
+ * The Durable Objects. AuditCounter counts dns_audit for the whole
+ * service: one object, one fixed hourly window, holding the hour and a
+ * count and nothing else. QuestionCounter does the same for the
+ * questions of dns_query_many, and counts them for each client address
+ * by the minute, in memory only. Like net.ts, this is the only file that imports its runtime module, so
  * the tests never load it.
  */
 
 import { DurableObject } from "cloudflare:workers";
+import { Allowance, type Grant, type Hour } from "./allowance.ts";
 
 interface Window {
 	hour: number;
@@ -45,5 +48,51 @@ export class AuditCounter extends DurableObject {
 		w.count++;
 		await this.ctx.storage.put("window", w);
 		return true;
+	}
+}
+
+export class QuestionCounter extends DurableObject {
+	private allowance = new Allowance();
+	private timer: ReturnType<typeof setTimeout> | undefined;
+
+	constructor(ctx: DurableObjectState, env: unknown) {
+		super(ctx, env as never);
+		ctx.blockConcurrencyWhile(async () => {
+			const saved = await ctx.storage.get<Hour>("hour");
+			if (saved !== undefined)
+				this.allowance.restore(saved);
+		});
+	}
+
+	async take(client: string, want: number, perMinute: number,
+	    perHour: number): Promise<Grant> {
+		const now = Date.now();
+		const g = this.allowance.take(now, client, want, perMinute,
+		    perHour);
+		this.forgetLater(now);
+		if (g.granted > 0)
+			await this.ctx.storage.put("hour", this.allowance.total());
+		return g;
+	}
+
+	async giveBack(taken: number, client: string, n: number):
+	    Promise<void> {
+		this.allowance.giveBack(Date.now(), taken, client, n);
+		await this.ctx.storage.put("hour", this.allowance.total());
+	}
+
+	/*
+	 * Forgets the client addresses when the minute ends. The timer also
+	 * keeps the object in memory until then: without one it could be
+	 * hibernated after ten quiet seconds, and every client's count
+	 * would start again.
+	 */
+	private forgetLater(now: number): void {
+		if (this.timer !== undefined)
+			return;
+		this.timer = setTimeout(() => {
+			this.timer = undefined;
+			this.allowance.expire(Date.now());
+		}, 60000 - now % 60000 + 10);
 	}
 }

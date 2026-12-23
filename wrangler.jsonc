@@ -30,11 +30,19 @@
 		}
 	],
 	// dns_audit for the whole service: one counter, AUDITS_PER_HOUR in
-	// src/app.ts. It holds the current hour and a count, nothing else.
+	// src/limits.ts. It holds the current hour and a count, nothing else.
+	// dns_query_many has another, MANY in src/limits.ts, which also
+	// counts by client address, in memory, for the current minute.
 	"durable_objects": {
-		"bindings": [{ "name": "AUDITS", "class_name": "AuditCounter" }]
+		"bindings": [
+			{ "name": "AUDITS", "class_name": "AuditCounter" },
+			{ "name": "QUESTIONS", "class_name": "QuestionCounter" }
+		]
 	},
-	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["AuditCounter"] }],
+	"migrations": [
+		{ "tag": "v1", "new_sqlite_classes": ["AuditCounter"] },
+		{ "tag": "v2", "new_sqlite_classes": ["QuestionCounter"] }
+	],
 	// A ceiling in case the code ever forgets its own budget: an audit
 	// sends at most 1,000 queries (src/audit.ts, LIMITS).
 	"limits": { "cpu_ms": 10000, "subrequests": 1100 }

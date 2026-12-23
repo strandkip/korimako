@@ -825,7 +825,7 @@ test("only one dns_audit per request", async () => {
 	const j = await mcp({}, [auditCall(1), auditCall(2)]);
 	assert.equal(j[0].result.isError, false);
 	assert.equal(j[1].result.isError, true);
-	assert.match(j[1].result.content[0].text, /one dns_audit per request/);
+	assert.match(j[1].result.content[0].text, /one dns_audit or dns_query_many per request/);
 });
 
 test("the per-client and service-wide audit limits refuse", async () => {

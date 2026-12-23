@@ -21,8 +21,9 @@
 
 /* HTTP routing, rate limiting and the request body limit. */
 
-import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX } from
-    "./limits.ts";
+import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX, MANY }
+    from "./limits.ts";
+import type { Grant } from "./allowance.ts";
 import { VERSION, handleRpc } from "./mcp.ts";
 import { aboutHtml, aboutText, wantsHtml } from "./page.ts";
 import type { Transport } from "./query.ts";
@@ -41,6 +42,16 @@ export interface Env {
 	AUDITS?: {
 		idFromName(name: string): unknown;
 		get(id: unknown): { admit(limit: number): Promise<boolean> };
+	};
+	/* The counter of dns_query_many's questions, another. */
+	QUESTIONS?: {
+		idFromName(name: string): unknown;
+		get(id: unknown): {
+			take(client: string, want: number, perMinute: number,
+			    perHour: number): Promise<Grant>;
+			giveBack(taken: number, client: string, n: number):
+			    Promise<void>;
+		};
 	};
 }
 
@@ -140,12 +151,14 @@ export async function handleRequest(req: Request, env: Env,
 	/*
 	 * Each audit is admitted on its own: at most one per request, so a
 	 * batch cannot multiply the subrequests, then the per-client and
-	 * service-wide limits.
+	 * service-wide limits. A list of questions counts as one of these
+	 * too, and is then charged by the question.
 	 */
-	let audits = 0;
+	let large = 0;
+	const ONE = "only one dns_audit or dns_query_many per request";
 	const admitAudit = async (): Promise<string | null> => {
-		if (++audits > 1)
-			return "only one dns_audit per request";
+		if (++large > 1)
+			return ONE;
 		if (env.AUDIT_LIMITER &&
 		    !(await env.AUDIT_LIMITER.limit({ key })).success)
 			return "audit rate limit exceeded: " +
@@ -157,8 +170,28 @@ export async function handleRequest(req: Request, env: Env,
 			    `audits an hour is reached; try again later`;
 		return null;
 	};
+	const counter = env.QUESTIONS?.get(env.QUESTIONS.idFromName("global"));
+	const admitMany = async (want: number): Promise<Grant | string |
+	    undefined> => {
+		if (++large > 1)
+			return ONE;
+		if (counter === undefined)
+			return undefined;
+		try {
+			return await counter.take(key, want, MANY.perMinute,
+			    MANY.perHour);
+		} catch {
+			/* Without its count the limit cannot be kept: refuse. */
+			return "the rate limit cannot be checked just now; try " +
+			    "again in a minute";
+		}
+	};
+	const giveBack = async (taken: number, n: number): Promise<void> => {
+		/* Failing to give back only leaves the client with less. */
+		await counter?.giveBack(taken, key, n).catch(() => {});
+	};
 	const cf = (req as { cf?: { colo?: unknown } }).cf;
-	const out = await handleRpc(t, body, { admitAudit,
+	const out = await handleRpc(t, body, { admitAudit, admitMany, giveBack,
 	    colo: typeof cf?.colo === "string" ? cf.colo : undefined });
 	if (out === null)
 		return new Response(null, { status: 202 });
