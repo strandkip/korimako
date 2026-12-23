@@ -151,9 +151,10 @@ or send e-mail to jabley@strandkip.nl. The front page says the same.
 korimako keeps no queries and no answers. It does not log them, and
 Workers Logs are turned off in `wrangler.jsonc`. To hold
 `dns_query_many` to its limit, it holds the client's address and a count
-in memory until the minute ends, and never stores them. The only things
-stored are two counts for the current hour: audits, and questions. Cloudflare keeps its usual
-request metrics for the account, which korimako cannot change. The
+in memory until the minute ends, and never writes them to storage. What
+it does write there is two totals for the current hour, of audits and of
+questions. Cloudflare keeps its usual request metrics for the account,
+which korimako cannot change. The
 resolver or server asked sees the query and the address of the
 Cloudflare data centre it came from.
 

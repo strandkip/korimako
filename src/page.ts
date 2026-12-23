@@ -59,7 +59,9 @@ Limits, per client address: ${REQUESTS_PER_MINUTE} requests a minute; ${AUDITS_P
 ${MANY.perMinute} dns_query_many questions a minute.
 Limits, for the whole service: ${AUDITS_PER_HOUR} audits an hour; ${MANY.perHour}
 dns_query_many questions an hour.
-Privacy: nothing about the queries is logged or kept.
+Privacy: queries and answers are never logged or kept. To count its
+questions, dns_query_many holds client addresses in memory, for the
+current minute only.
 
 Caveats: one vantage point; TCP only, because Workers cannot send UDP;
 name servers on Cloudflare's own addresses cannot be reached, so
@@ -199,7 +201,7 @@ inconsistent.</p>
 <li>${REQUESTS_PER_MINUTE} requests a minute, and ${AUDITS_PER_MINUTE} audits a minute, per client address.</li>
 <li>${AUDITS_PER_HOUR} audits an hour for the whole service.</li>
 <li>For <code>dns_query_many</code>, ${MANY.perMinute} questions a minute per client address, and ${MANY.perHour} an hour for the whole service.</li>
-<li>Nothing about the queries is logged or kept.</li>
+<li>Queries and answers are never logged or kept. To count its questions, <code>dns_query_many</code> holds client addresses in memory, for the current minute only.</li>
 </ul>
 <p class="small">One vantage point, and TCP only, because Workers cannot
 send UDP. Name servers on Cloudflare's own addresses cannot be reached

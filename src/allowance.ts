@@ -48,9 +48,38 @@ const MINUTE_MS = 60000;
 const HOUR_MS = 3600000;
 
 export class Allowance {
+	private later: ((f: () => void, ms: number) => void) | undefined;
+	private waiting = false;
 	private minute = 0;
 	private clients = new Map<string, number>();
 	private hour: Hour = { hour: 0, count: 0 };
+
+	/*
+	 * later is setTimeout, or a stand-in. With it, client addresses are
+	 * forgotten when their minute ends, whether or not anyone calls
+	 * again. A Durable Object needs that timer for another reason too:
+	 * with none set it can be hibernated after ten quiet seconds, and
+	 * every client's count would start again.
+	 */
+	constructor(later?: (f: () => void, ms: number) => void) {
+		this.later = later;
+	}
+
+	/* How many client addresses are held. */
+	held(): number {
+		return this.clients.size;
+	}
+
+	private forgetLater(now: number): void {
+		if (this.later === undefined || this.waiting)
+			return;
+		this.waiting = true;
+		const ms = MINUTE_MS - now % MINUTE_MS;
+		this.later(() => {
+			this.waiting = false;
+			this.expire(now + ms);
+		}, ms);
+	}
 
 	/* The hour's total as last stored, so that it outlives the object. */
 	restore(saved: Hour): void {
@@ -83,6 +112,7 @@ export class Allowance {
 		if (granted > 0) {
 			this.clients.set(client, used + granted);
 			this.hour.count += granted;
+			this.forgetLater(now);
 		}
 		const g: Grant = { granted, at: now, minuteLeft: minuteLeft -
 		    granted, hourLeft: hourLeft - granted };

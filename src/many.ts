@@ -314,6 +314,8 @@ export function renderMany(r: ManyResult, format: "text" | "json"): string {
 			elapsed_ms: r.elapsedMs, outcomes: Object.fromEntries(tally),
 			not_asked: r.left.length, not_shown: unshown.length,
 			...(r.left.length ? { reason: reason(r) } : {}),
+			...(unshown.length ? { reason_not_shown: "the answers " +
+			    `passed ${MANY.chars} characters` } : {}),
 			...(left.length ? { retry_after_s: wait } : {}),
 			...(estimate !== undefined ? { estimate_s: estimate } : {}),
 			...(r.grant ? { client_left_this_minute: r.grant.minuteLeft,

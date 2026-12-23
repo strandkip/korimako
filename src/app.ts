@@ -43,7 +43,10 @@ export interface Env {
 		idFromName(name: string): unknown;
 		get(id: unknown): { admit(limit: number): Promise<boolean> };
 	};
-	/* The counter of dns_query_many's questions, another. */
+	/*
+	 * The counter of dns_query_many's questions, another. Without it
+	 * every list is refused.
+	 */
 	QUESTIONS?: {
 		idFromName(name: string): unknown;
 		get(id: unknown): {
@@ -171,19 +174,19 @@ export async function handleRequest(req: Request, env: Env,
 		return null;
 	};
 	const counter = env.QUESTIONS?.get(env.QUESTIONS.idFromName("global"));
-	const admitMany = async (want: number): Promise<Grant | string |
-	    undefined> => {
+	const admitMany = async (want: number): Promise<Grant | string> => {
 		if (++large > 1)
 			return ONE;
+		/* Without its counter the limit cannot be kept: refuse. */
+		const no = "the rate limit cannot be checked just now; try " +
+		    "again in a minute";
 		if (counter === undefined)
-			return undefined;
+			return no;
 		try {
 			return await counter.take(key, want, MANY.perMinute,
 			    MANY.perHour);
 		} catch {
-			/* Without its count the limit cannot be kept: refuse. */
-			return "the rate limit cannot be checked just now; try " +
-			    "again in a minute";
+			return no;
 		}
 	};
 	const giveBack = async (taken: number, n: number): Promise<void> => {

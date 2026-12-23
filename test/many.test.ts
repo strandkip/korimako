@@ -136,7 +136,8 @@ async function post(w: World, env: Env, body: unknown): Promise<unknown> {
 	return await res.json();
 }
 
-async function many(w: World, args: unknown, env: Env = {}) {
+async function many(w: World, args: unknown,
+    env: Env = counter(w.t.now).env) {
 	const j = await post(w, env, message(args)) as Reply;
 	return { error: j.result.isError, text: j.result.content[0].text };
 }
@@ -171,6 +172,24 @@ test("the hour's total outlives the object, and client counts do not",
 	b.restore(a.total());
 	const g = b.take(T0, "a", 10, 10, 10);
 	assert.deepEqual([g.granted, g.by], [5, "service"]);
+});
+
+test("client addresses are forgotten when their minute ends", () => {
+	const timers: { f: () => void; ms: number }[] = [];
+	const a = new Allowance((f, ms) => timers.push({ f, ms }));
+	/* One timer a minute, however many ask, set as soon as one does. */
+	a.take(T0 + 20000, "a", 1, 10, 100);
+	a.take(T0 + 30000, "b", 1, 10, 100);
+	assert.deepEqual(timers.map((x) => x.ms), [40000]);
+	assert.equal(a.held(), 2);
+	timers[0].f();
+	assert.equal(a.held(), 0);
+	assert.equal(a.total().count, 2);
+	/* And another in the next minute. */
+	a.take(T0 + 70000, "a", 1, 10, 100);
+	assert.deepEqual(timers.map((x) => x.ms), [40000, 50000]);
+	timers[1].f();
+	assert.equal(a.held(), 0);
 });
 
 test("questions given back can be asked again, in their own window", () => {
@@ -302,7 +321,10 @@ test("answers that do not fit are left, and one too long is named",
 			const j = JSON.parse(r.text);
 			assert.equal(j.status.not_asked, 0);
 			assert.ok(j.status.not_shown > 0);
+			assert.match(j.status.reason_not_shown, /passed 50000/);
 			assert.equal(j.answers.length + j.next[0].names.length, 40);
+			/* What is left can be sent as it is. */
+			assert.equal((await many(world(), j.next[0])).error, false);
 		} else
 			assert.match(r.text, /asked but not shown: the answers passed 50000/);
 		const long = await many(world(20, 12000), { names: ["a.example"],
@@ -314,7 +336,7 @@ test("answers that do not fit are left, and one too long is named",
 
 test("one list per request, and none when the counter is away", async () => {
 	const w = world();
-	const two = await post(w, {}, [message({ names: ["a.example"] }, 1),
+	const two = await post(w, counter(w.t.now).env, [message({ names: ["a.example"] }, 1),
 	    message({ names: ["b.example"] }, 2)]) as Reply[];
 	assert.equal(two[0].result.isError, false);
 	assert.equal(two[1].result.isError, true);
@@ -324,9 +346,11 @@ test("one list per request, and none when the counter is away", async () => {
 		take: (): Promise<Grant> => Promise.reject(new Error("away")),
 		giveBack: async () => {},
 	}) } };
-	const r = await many(w, { names: ["c.example"] }, away);
-	assert.equal(r.error, true);
-	assert.match(r.text, /cannot be checked/);
+	for (const env of [away, {}]) {
+		const r = await many(w, { names: ["c.example"] }, env);
+		assert.equal(r.error, true);
+		assert.match(r.text, /cannot be checked/);
+	}
 	assert.equal(w.asked.length, 1);
 });
 

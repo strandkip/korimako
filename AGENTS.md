@@ -76,8 +76,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   queries as one request. Anything that can hold several queries is
   charged for each.
 - A Durable Object with no timer set can be hibernated after ten quiet
-  seconds, and loses what it holds in memory. `QuestionCounter` keeps
-  one until its minute ends.
+  seconds, and loses what it holds in memory. `Allowance` keeps
+  one, for `QuestionCounter`, until its minute ends.
 - New RDATA types get a fixture in `test/fixtures.json`. Those were made
   with dnspython 2.9.2 from zone file lines, which are kept in the `src`
   field. Where dig and dnspython differ, the test says which one we

@@ -263,10 +263,10 @@ export interface CallContext {
 	/* Returns an error message if this audit may not run now. */
 	admitAudit?: () => Promise<string | null>;
 	/*
-	 * Asks to send this many questions. Returns how many may go, an
-	 * error message, or undefined where nothing is counted.
+	 * Asks to send this many questions. Returns how many may go, or an
+	 * error message.
 	 */
-	admitMany?: (want: number) => Promise<Grant | string | undefined>;
+	admitMany?: (want: number) => Promise<Grant | string>;
 	/* Returns n questions granted at the time taken, but not asked. */
 	giveBack?: (taken: number, n: number) => Promise<void>;
 }

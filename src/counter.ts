@@ -52,8 +52,9 @@ export class AuditCounter extends DurableObject {
 }
 
 export class QuestionCounter extends DurableObject {
-	private allowance = new Allowance();
-	private timer: ReturnType<typeof setTimeout> | undefined;
+	private allowance = new Allowance((f, ms) => {
+		setTimeout(f, ms);
+	});
 
 	constructor(ctx: DurableObjectState, env: unknown) {
 		super(ctx, env as never);
@@ -66,10 +67,8 @@ export class QuestionCounter extends DurableObject {
 
 	async take(client: string, want: number, perMinute: number,
 	    perHour: number): Promise<Grant> {
-		const now = Date.now();
-		const g = this.allowance.take(now, client, want, perMinute,
-		    perHour);
-		this.forgetLater(now);
+		const g = this.allowance.take(Date.now(), client, want,
+		    perMinute, perHour);
 		if (g.granted > 0)
 			await this.ctx.storage.put("hour", this.allowance.total());
 		return g;
@@ -79,20 +78,5 @@ export class QuestionCounter extends DurableObject {
 	    Promise<void> {
 		this.allowance.giveBack(Date.now(), taken, client, n);
 		await this.ctx.storage.put("hour", this.allowance.total());
-	}
-
-	/*
-	 * Forgets the client addresses when the minute ends. The timer also
-	 * keeps the object in memory until then: without one it could be
-	 * hibernated after ten quiet seconds, and every client's count
-	 * would start again.
-	 */
-	private forgetLater(now: number): void {
-		if (this.timer !== undefined)
-			return;
-		this.timer = setTimeout(() => {
-			this.timer = undefined;
-			this.allowance.expire(Date.now());
-		}, 60000 - now % 60000 + 10);
 	}
 }

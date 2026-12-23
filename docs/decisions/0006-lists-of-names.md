@@ -38,7 +38,7 @@ A Durable Object counts 3 and 4, rather than a rate limiting binding,
 which says only yes or no and counts separately in each Cloudflare
 location. The object can grant part of a list and say what is left.
 Questions granted but not asked, because time ran out, are given back.
-If the object cannot be reached, the list is refused.
+If the object cannot be reached, or is not there, the list is refused.
 
 ## What is kept
 
