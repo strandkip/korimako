@@ -127,7 +127,7 @@ test("notifications get 202 and no body", async () => {
 	assert.equal(await res.text(), "");
 });
 
-test("tools/list offers dns_query and dns_audit", async () => {
+test("tools/list offers the three tools", async () => {
 	const { t } = fake();
 	const res = await rpc(t, { jsonrpc: "2.0", id: "x",
 	    method: "tools/list" });
@@ -135,7 +135,7 @@ test("tools/list offers dns_query and dns_audit", async () => {
 	    { name: string; annotations: { readOnlyHint: boolean } }[] } };
 	assert.equal(j.id, "x");
 	assert.deepEqual(j.result.tools.map((x) => x.name),
-	    ["dns_query", "dns_audit"]);
+	    ["dns_query", "dns_query_many", "dns_audit"]);
 	assert.ok(j.result.tools.every((x) => x.annotations.readOnlyHint));
 });
 
@@ -366,6 +366,8 @@ test("the front page is text for programs and HTML for browsers",
 		assert.match(body, /POST \/mcp/);
 		assert.match(body, /120 requests a minute; 6 audits a minute/);
 		assert.match(body, /500 audits an hour/);
+		assert.match(body, /400 dns_query_many questions a minute/);
+		assert.match(body, /20000\s+dns_query_many questions an hour/);
 		assert.match(body, /github\.com\/strandkip\/korimako\/issues/);
 		assert.match(body, /jabley@strandkip\.nl/);
 	}

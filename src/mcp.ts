@@ -25,7 +25,10 @@
  * no server-sent events, no state kept between requests.
  */
 
+import type { Grant } from "./allowance.ts";
 import { LIMITS, auditArgs, auditText, compact, runAudit } from "./audit.ts";
+import { MANY } from "./limits.ts";
+import { manyArgs, renderMany, runMany } from "./many.ts";
 import { digText } from "./present.ts";
 import { RESOLVERS, type Transport, runQuery, toJSON } from "./query.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
@@ -40,7 +43,9 @@ const INSTRUCTIONS = "korimako makes DNS queries on your behalf, for " +
     "would use dig. By default it asks a public validating resolver " +
     "over DoH, so the AD flag in the answer means the resolver " +
     "validated it with DNSSEC; give server to ask a particular name " +
-    "server directly over TCP instead. Use dns_audit to check a " +
+    "server directly over TCP instead. When you have a list of names " +
+    "to look up, use dns_query_many once rather than dns_query for " +
+    "each. Use dns_audit to check a " +
     "delegation from the root down: it asks every authoritative " +
     "server at every address, validates DNSSEC, and lists what is " +
     "broken or inconsistent.";
@@ -132,6 +137,59 @@ export const TOOLS = [
 		},
 	},
 	{
+		name: "dns_query_many",
+		title: "DNS queries for a list of names",
+		description: "Look up a list of names in one call: every name " +
+		    "for every type given, asked of a public validating " +
+		    `resolver over DoH, up to ${MANY.questions} questions ` +
+		    "(names times types). Use it instead of calling dns_query " +
+		    "many times. The answer gives each question's RCODE, " +
+		    "whether AD was set, any Extended DNS Error, and the " +
+		    "answer records with TTLs; use dns_query to see a whole " +
+		    "message. A list usually takes a few seconds. Limits: " +
+		    `${MANY.perMinute} questions a minute per client address, ` +
+		    "which claude.ai's users share, and " +
+		    `${MANY.perHour} an hour for the whole service. If a limit ` +
+		    "stops it early you still get the answers so far: the " +
+		    "first lines say how many are left, how many seconds to " +
+		    "wait and about how long the rest will take, and the end " +
+		    "gives the arguments for the next call.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				names: { type: "array", items: { type: "string" },
+				    minItems: 1, description:
+				    "The names to look up. Duplicates are asked " +
+				    "once. IDNs are converted to A-labels." },
+				types: { type: "array", items: { type: "string" },
+				    minItems: 1, description:
+				    "The RR types to ask for at each name, as for " +
+				    "dns_query. Defaults to A alone." },
+				resolver: { type: "string",
+				    enum: Object.keys(RESOLVERS), description:
+				    "Which public resolver to ask. Defaults to " +
+				    "cloudflare. To ask a server of your own " +
+				    "choosing, use dns_query." },
+				dnssec: { type: "boolean", description:
+				    "Set the DO bit, to get RRSIG records too. " +
+				    "Default false." },
+				cd: { type: "boolean", description:
+				    "Set CD (checking disabled). Default false." },
+				format: { type: "string", enum: ["text", "json"],
+				    description: "text (default) or json." },
+			},
+			required: ["names"],
+			additionalProperties: false,
+		},
+		annotations: {
+			title: "DNS queries for a list of names",
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		},
+	},
+	{
 		name: "dns_audit",
 		title: "DNS delegation audit",
 		description: "Audit the delegation chain of a name, from the " +
@@ -204,6 +262,13 @@ export interface CallContext {
 	colo?: string;
 	/* Returns an error message if this audit may not run now. */
 	admitAudit?: () => Promise<string | null>;
+	/*
+	 * Asks to send this many questions. Returns how many may go, or an
+	 * error message.
+	 */
+	admitMany?: (want: number) => Promise<Grant | string>;
+	/* Returns n questions granted at the time taken, but not asked. */
+	giveBack?: (taken: number, n: number) => Promise<void>;
 }
 
 type Id = string | number | null;
@@ -243,6 +308,8 @@ async function callTool(t: Transport, params: unknown,
 			return toolError(`unknown argument ${k}`);
 	if (tool.name === "dns_audit")
 		return callAudit(t, args, ctx);
+	if (tool.name === "dns_query_many")
+		return callMany(t, args, ctx);
 	const format = args.format ?? "dig";
 	if (format !== "dig" && format !== "json")
 		return toolError("format must be dig or json");
@@ -257,6 +324,35 @@ async function callTool(t: Transport, params: unknown,
 		if (e instanceof DnsParseError)
 			return toolError(`could not parse the response: ${e.message}`);
 		if (e instanceof Error && e.name === "NetError")
+			return toolError(e.message);
+		throw e;
+	}
+}
+
+async function callMany(t: Transport, args: { [k: string]: unknown },
+    ctx: CallContext) {
+	const format = args.format ?? "text";
+	if (format !== "text" && format !== "json")
+		return toolError("format must be text or json");
+	try {
+		/* Check the arguments before spending any allowance. */
+		const a = manyArgs(args);
+		const want = a.questions.length;
+		const grant = want > 0 && ctx.admitMany ?
+		    await ctx.admitMany(want) : undefined;
+		if (typeof grant === "string")
+			return toolError(grant);
+		const r = await runMany(t, a, grant);
+		const unused = grant === undefined ? 0 : grant.granted - r.asked;
+		if (unused > 0 && grant !== undefined && ctx.giveBack) {
+			await ctx.giveBack(grant.at, unused);
+			grant.minuteLeft += unused;
+			grant.hourLeft += unused;
+		}
+		return { content: [{ type: "text", text: renderMany(r, format) }],
+		    isError: r.asked === 0 };
+	} catch (e) {
+		if (e instanceof DnsInputError)
 			return toolError(e.message);
 		throw e;
 	}

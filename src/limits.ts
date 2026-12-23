@@ -39,3 +39,20 @@ export const AUDITS_PER_MINUTE = 6;
 
 /* dns_audit calls for the whole service, per hour (counter.ts). */
 export const AUDITS_PER_HOUR = 500;
+
+/* dns_query_many (many.ts, allowance.ts). A question is a name and type. */
+export const MANY = {
+	/* Questions in a call. */
+	questions: 200,
+	/* Asked at once: what a Worker may have waiting for headers. */
+	atOnce: 6,
+	/* No question starts later than this; each has 5 s of its own. */
+	timeMs: 25000,
+	/* Questions per client address, per minute. */
+	perMinute: 400,
+	/* Questions for the whole service, per hour. */
+	perHour: 20000,
+	/* Characters of answers in a reply, and in any one of them. */
+	chars: 50000,
+	answerChars: 10000,
+};

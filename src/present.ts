@@ -29,7 +29,7 @@ function pad(s: string, w: number): string {
 	return s.length >= w ? s + " " : s + " ".repeat(w - s.length);
 }
 
-function line(rr: Record): string {
+export function recordLine(rr: Record): string {
 	return pad(rr.name, 24) + pad(String(rr.ttl), 8) +
 	    pad(className(rr.class), 4) + pad(typeName(rr.type), 8) +
 	    rr.rdata + (rr.malformed ? `\t; malformed: ${rr.malformed}` : "");
@@ -99,7 +99,7 @@ export function digText(r: QueryResult): string {
 			return;
 		out.push("", `;; ${title} SECTION:`);
 		for (const rr of rrs)
-			out.push(line(rr));
+			out.push(recordLine(rr));
 	};
 	section("ANSWER", m.answer);
 	section("AUTHORITY", m.authority);

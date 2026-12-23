@@ -11,3 +11,4 @@ why.
 | [0003](0003-public-rate-limited-nothing-kept.md) | Public, rate limited, and nothing kept | Accepted |
 | [0004](0004-tests-on-plain-node.md) | Tests on plain Node.js, so they run on OpenBSD | Proposed |
 | [0005](0005-dns-audit.md) | A delegation audit, with policy from the IANA registries | Proposed |
+| [0006](0006-lists-of-names.md) | Lists of names, limited by the question | Accepted |
