@@ -29,14 +29,18 @@ import { test } from "node:test";
 import { handleRequest } from "../src/app.ts";
 import { PROTOCOL_VERSIONS, handleRpc } from "../src/mcp.ts";
 import type { Transport } from "../src/query.ts";
+import { decodeMessage } from "../src/wire.ts";
 
 interface Sent { how: "doh" | "tcp" | "tls"; to: string; port?: number;
     query: Uint8Array }
 
 /* Answers every A query with 192.0.2.1, and records what it was sent. */
-function fake(opts: { fail?: string; addr?: string } = {}) {
+function fake(opts: { fail?: string; addr?: string;
+    answer?: Uint8Array } = {}) {
 	const sent: Sent[] = [];
 	const answer = (q: Uint8Array): Uint8Array => {
+		if (opts.answer)
+			return opts.answer;
 		let p = 12;
 		while (q[p] !== 0)
 			p += q[p] + 1;
@@ -321,6 +325,61 @@ test("json format gives mnemonics and fields", async () => {
 	    class: "IN", type: "A", rdata: "192.0.2.1",
 	    fields: { address: "192.0.2.1" } });
 	assert.equal(j.edns.udp, 1232);
+});
+
+test("wire format gives the messages exactly as they crossed the network",
+    async () => {
+	const octets = (s: string) => Uint8Array.from(Buffer.from(s, "base64"));
+	for (const [where, how] of [[{}, "doh"], [{ server: "192.0.2.53" },
+	    "tcp"], [{ server: "192.0.2.53", transport: "tls" }, "tls"]] as
+	    [object, string][]) {
+		const { t, sent } = fake();
+		const r = await call(t, { name: "example.com", dnssec: true,
+		    format: "wire", ...where });
+		assert.equal(r.isError, false, r.text);
+		const j = JSON.parse(r.text);
+		assert.equal(sent[0].how, how);
+		assert.deepEqual(octets(j.wire.query), sent[0].query);
+		const response = octets(j.wire.response);
+		assert.equal(j.size, response.length);
+		const m = decodeMessage(response);
+		assert.equal(m.header.id, how === "doh" ? 0 : 0xbeef);
+		assert.equal(m.answer[0].rdata, "192.0.2.1");
+		assert.equal(j.query.name, "example.com.");
+		assert.equal(j.answer, undefined);
+		assert.equal(j.warnings, undefined);
+	}
+});
+
+test("wire format keeps every octet, and still warns", async () => {
+	/* Another ID, no question, and octets after the message. */
+	const odd = Uint8Array.from([0x12, 0x34, 0x80, 0, 0, 0, 0, 0, 0, 0,
+	    0, 0, 0xff, 0xfe, 0]);
+	const { t } = fake({ answer: odd });
+	const j = JSON.parse((await call(t, { name: "example.com",
+	    server: "192.0.2.53", format: "wire" })).text);
+	assert.deepEqual(Uint8Array.from(Buffer.from(j.wire.response,
+	    "base64")), odd);
+	assert.match(j.warnings.join("\n"), /response ID 4660 does not match/);
+
+	/* The largest message there is. */
+	const big = new Uint8Array(65535);
+	big[2] = 0x80;
+	const r = await call(fake({ answer: big }).t, { name: "example.com",
+	    format: "wire" });
+	assert.equal(JSON.parse(r.text).size, 65535);
+	assert.equal(Buffer.from(JSON.parse(r.text).wire.response,
+	    "base64").length, 65535);
+});
+
+test("wire format does not hand back what is not DNS", async () => {
+	const { t } = fake({ answer: new TextEncoder().encode(
+	    "SSH-2.0-OpenSSH_10.3 secret banner") });
+	const r = await call(t, { name: "example.com", server: "192.0.2.53",
+	    port: 2222, format: "wire" });
+	assert.equal(r.isError, true);
+	assert.match(r.text, /could not parse the response/);
+	assert.doesNotMatch(r.text, /banner|U1NI/);
 });
 
 test("HTTP: wrong method, path, type and body are refused", async () => {

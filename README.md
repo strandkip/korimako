@@ -30,7 +30,7 @@ It offers three tools. `dns_query` works like `dig`:
 | `rd`       | `true`       | Set RD (recursion desired). |
 | `edns`     | `true`       | Send an OPT record, with a UDP size of 1232. |
 | `nsid`     | `false`      | Ask for the server's NSID. |
-| `format`   | `dig`        | `dig` for dig-style text, `json` for structured JSON. |
+| `format`   | `dig`        | `dig` for dig-style text, `json` for structured JSON, `wire` for the messages themselves in base64. |
 
 Queries always set AD, as dig does, so that a validating resolver
 reports whether it validated the answer.
@@ -43,6 +43,16 @@ for some fifty types. The rest use the RFC 3597 generic form. In JSON,
 the common types also come with their values as separate fields: TXT
 strings kept apart, DNSKEY key tags and flag meanings, RRSIG times as
 ISO 8601 dates, and SVCB and HTTPS parameters taken apart.
+
+`format: wire` is for a program with its own DNS code, such as one that
+checks signatures itself, running where it cannot reach port 53. It
+gives the same JSON about the query, the server and any warnings, but in
+place of the decoded sections it has `wire.query` and `wire.response`,
+the two messages exactly as sent and received, in base64, without TCP's
+length prefix. korimako writes the query, so take the message ID from
+`wire.query`. A response that korimako cannot decode as DNS is an error
+in this format too, so a server that does not speak DNS cannot be read
+through it.
 
 Without `server`, the query goes as an RFC 8484 DoH POST in wire format
 to a public validating resolver, so AD in the answer is meaningful.

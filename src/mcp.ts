@@ -30,7 +30,9 @@ import { LIMITS, auditArgs, auditText, compact, runAudit } from "./audit.ts";
 import { MANY } from "./limits.ts";
 import { manyArgs, renderMany, runMany } from "./many.ts";
 import { digText } from "./present.ts";
-import { RESOLVERS, type Transport, runQuery, toJSON } from "./query.ts";
+import {
+	RESOLVERS, type Transport, runQuery, toJSON, toWire,
+} from "./query.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
 
 export const VERSION = "0.1.0";
@@ -118,12 +120,16 @@ export const TOOLS = [
 				    "Default true." },
 				nsid: { type: "boolean", description:
 				    "Ask for the server's NSID. Default false." },
-				format: { type: "string", enum: ["dig", "json"],
+				format: { type: "string", enum: ["dig", "json", "wire"],
 				    description: "dig (default) for dig-style " +
 				    "text, json for the same response as " +
 				    "structured JSON, with per-type fields such " +
 				    "as TXT strings, DNSKEY key tags and RRSIG " +
-				    "times." },
+				    "times. wire is for programs with their own " +
+				    "DNS code: JSON with the query and the " +
+				    "response as sent and received, in base64 " +
+				    "(wire.query and wire.response), and no " +
+				    "decoded sections." },
 			},
 			required: ["name"],
 			additionalProperties: false,
@@ -311,12 +317,12 @@ async function callTool(t: Transport, params: unknown,
 	if (tool.name === "dns_query_many")
 		return callMany(t, args, ctx);
 	const format = args.format ?? "dig";
-	if (format !== "dig" && format !== "json")
-		return toolError("format must be dig or json");
+	if (format !== "dig" && format !== "json" && format !== "wire")
+		return toolError("format must be dig, json or wire");
 	try {
 		const r = await runQuery(t, args as never);
-		const text = format === "json" ?
-		    JSON.stringify(toJSON(r), null, 1) : digText(r);
+		const text = format === "dig" ? digText(r) : JSON.stringify(
+		    format === "json" ? toJSON(r) : toWire(r), null, 1);
 		return { content: [{ type: "text", text }], isError: false };
 	} catch (e) {
 		if (e instanceof DnsInputError)

@@ -29,7 +29,7 @@ import {
 	EDE_CODES, EDNS_OPTIONS, className, classNumber, opcodeName,
 	rcodeName, typeName, typeNumber,
 } from "./constants.ts";
-import { ipv4, ipv6 } from "./rdata.ts";
+import { base64, ipv4, ipv6 } from "./rdata.ts";
 import {
 	DnsInputError, type Message, decodeMessage, encodeQuery, hex,
 	nameText, parseName,
@@ -104,6 +104,8 @@ export interface QueryResult {
 	};
 	elapsedMs: number;
 	when: string;
+	/* The query and the response as they crossed the network. */
+	wire: { query: Uint8Array; response: Uint8Array };
 	message: Message;
 	warnings: string[];
 }
@@ -251,7 +253,7 @@ export async function runQuery(t: Transport, args: QueryArgs):
 	    rd, cd, ad: true, edns, do: dnssec, udpSize: UDP_SIZE, nsid });
 
 	const flags = [...(rd ? ["rd"] : []), "ad", ...(cd ? ["cd"] : [])];
-	const result: Omit<QueryResult, "message" | "elapsedMs"> = {
+	const result: Omit<QueryResult, "message" | "elapsedMs" | "wire"> = {
 		query: {
 			name: nameText(labels), type: typeName(type),
 			class: className(klass), flags,
@@ -327,7 +329,7 @@ export async function runQuery(t: Transport, args: QueryArgs):
 		w.push("the response is truncated (TC is set)");
 	w.push(...message.warnings);
 
-	return { ...result, elapsedMs, message };
+	return { ...result, elapsedMs, wire: { query, response: raw }, message };
 }
 
 /* EDNS options, decoded where we know them. */
@@ -444,6 +446,26 @@ export function toJSON(r: QueryResult): unknown {
 		answer: m.answer.map(rr),
 		authority: m.authority.map(rr),
 		additional: m.additional.map(rr),
+		...(r.warnings.length ? { warnings: r.warnings } : {}),
+	};
+}
+
+/*
+ * The messages themselves, in base64, for a program with its own DNS
+ * code. Only a response that decodeMessage() accepted gets this far, so
+ * that a server that does not speak DNS cannot be read through here.
+ */
+export function toWire(r: QueryResult): unknown {
+	return {
+		query: r.query,
+		server: r.server,
+		when: r.when,
+		elapsed_ms: r.elapsedMs,
+		size: r.wire.response.length,
+		wire: {
+			query: base64(r.wire.query),
+			response: base64(r.wire.response),
+		},
 		...(r.warnings.length ? { warnings: r.warnings } : {}),
 	};
 }
