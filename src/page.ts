@@ -46,7 +46,9 @@ Auth:      none
 Tools:
   dns_query  one query, like dig: any type and class, the DO, CD and
              RD bits, NSID, EDNS; to a public validating resolver over
-             DoH, or straight to a name server over TCP, DoT or DoH
+             DoH, or straight to a name server over TCP, DoT or DoH;
+             the answer as dig-style text, as JSON, or as the message
+             itself in base64
   dns_query_many
              a list of names, up to ${MANY.questions} questions a call, asked
              of a public validating resolver; if a limit stops it, the
@@ -179,7 +181,7 @@ Streamable HTTP and needs no authentication.</p>
 <p>One query, like dig: any type and class, the DO, CD and RD bits, NSID
 and EDNS. It goes to a public validating resolver over DoH, or straight
 to a name server over TCP, DoT or DoH, and the whole response comes
-back.</p>
+back: as dig-style text, as JSON, or as the message itself in base64.</p>
 </div>
 <div class="tool">
 <h3><code>dns_query_many</code></h3>

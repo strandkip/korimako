@@ -57,6 +57,9 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   a random ID and the response is checked against it.
 - DoH to a user-given URL is held to https on port 443 with no
   credentials, so the tool cannot be turned into a web proxy.
+- `format: wire` returns a response's octets only once `decodeMessage()`
+  has accepted them, for the same reason. Do not make it return what
+  the decoder refused.
 - When `connect()` fails, the runtime's words ("Stream was cancelled",
   "Network connection lost") do not say whether nothing listened or
   the address is one a Worker may not reach, so the error goes by the
