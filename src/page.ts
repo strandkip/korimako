@@ -33,6 +33,34 @@ const SOURCE = "https://github.com/strandkip/korimako";
 const ISSUES = `${SOURCE}/issues`;
 const CONTACT = "jabley@strandkip.nl";
 
+/*
+ * Strandkip's MCP servers, listed on each one's front page in place
+ * of a central index. Keep this list, and the page's layout, the same
+ * in each of them (whēkau's src/page.ts has the other copy).
+ */
+export const SERVERS: { name: string; host: string; about: string }[] = [
+	{ name: "korimako", host: "korimako.mcp.strandkip.nl",
+	    about: "DNS for agents: queries like dig, and delegation audits" },
+	{ name: "whēkau", host: "whekau.mcp.strandkip.nl",
+	    about: "the IETF's documents and IANA's registries, for agents" },
+];
+
+function serversText(self: string): string {
+	return SERVERS.map((x) => `  ${x.name}${x.name === self ?
+	    " (this one)" : ""}: ${x.about}\n    https://${x.host}/mcp`)
+	    .join("\n");
+}
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+function serversHtml(self: string): string {
+	return SERVERS.map((x) => x.name === self ?
+	    `<li><strong>${esc(x.name)}</strong> (this one): ${esc(x.about)}` +
+	    "</li>" : `<li><a href="https://${esc(x.host)}/">${esc(x.name)}</a>: ` +
+	    `${esc(x.about)}</li>`).join("\n");
+}
+
 export function aboutText(version: string): string {
 	return `korimako ${version}
 
@@ -69,6 +97,9 @@ Caveats: one vantage point; TCP only, because Workers cannot send UDP;
 name servers on Cloudflare's own addresses cannot be reached, so
 dns_audit reads those zones through 1.1.1.1 and marks them as not
 authoritative.
+
+Strandkip's MCP servers:
+${serversText("korimako")}
 
 Problems and suggestions: if it doesn't seem to work, or you have an
 idea, open an issue or a pull request at ${ISSUES},
@@ -214,6 +245,11 @@ and marks them as not authoritative.</p>
 <p>If it doesn't seem to work, or you have an idea, open an
 <a href="${ISSUES}">issue</a> or a pull request on GitHub, or send
 e-mail to <a href="mailto:${CONTACT}">${CONTACT}</a>.</p>
+
+<h2>Strandkip's MCP servers</h2>
+<ul>
+${serversHtml("korimako")}
+</ul>
 
 <footer>
 <p>korimako ${version}. The korimako, or bellbird, is a New Zealand bird:
