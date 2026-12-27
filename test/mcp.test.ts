@@ -433,7 +433,7 @@ test("the front page is text for programs and HTML for browsers",
 		assert.doesNotMatch(body, /whēkau \(this one\)/);
 		assert.ok(body.indexOf("  korimako (this one)") <
 		    body.indexOf("  whēkau:"));
-		assert.match(body, /whēkau: the IETF's documents.*\n    https:\/\/whekau\.mcp\.strandkip\.nl\/mcp/);
+		assert.match(body, /whēkau: the IETF and IANA, for agents.*\n    https:\/\/whekau\.mcp\.strandkip\.nl\/mcp/);
 	}
 	const browser = "text/html,application/xhtml+xml,application/xml;" +
 	    "q=0.9,*/*;q=0.8";
@@ -448,7 +448,7 @@ test("the front page is text for programs and HTML for browsers",
 	assert.match(html, /href="mailto:jabley@strandkip\.nl"/);
 	assert.match(html, /korimako\/issues">issue</);
 	assert.match(html, /<strong>korimako<\/strong> \(this one\)/);
-	assert.match(html, /<a href="https:\/\/whekau\.mcp\.strandkip\.nl\/">whēkau<\/a>/);
+	assert.match(html, /<a href="https:\/\/whekau\.mcp\.strandkip\.nl\/">whēkau<\/a>: the IETF and IANA, for agents<\/li>/);
 	assert.doesNotMatch(html, /href="https:\/\/korimako\.|<strong>whēkau/);
 	assert.doesNotMatch(html, /<script|https?:\/\/fonts\./);
 	const head = await handleRequest(new Request("https://korimako.test/",
