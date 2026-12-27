@@ -57,7 +57,7 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;")
 function serversHtml(self: string): string {
 	return SERVERS.map((x) => x.name === self ?
 	    `<li><strong>${esc(x.name)}</strong> (this one): ${esc(x.about)}` +
-	    "</li>" : `<li><a href="https://${x.host}/">${esc(x.name)}</a>: ` +
+	    "</li>" : `<li><a href="https://${esc(x.host)}/">${esc(x.name)}</a>: ` +
 	    `${esc(x.about)}</li>`).join("\n");
 }
 
