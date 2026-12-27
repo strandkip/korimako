@@ -23,6 +23,9 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
 - `src/present.ts`: dig-style text.
 - `src/mcp.ts`: the MCP JSON-RPC methods and the tool definition.
 - `src/app.ts`: HTTP routing, the rate limiter, body limits.
+- `src/page.ts`: the front page, as text and as HTML. Its layout and
+  its list of Strandkip's MCP servers match whēkau's: keep the two in
+  step.
 - `src/net.ts`: the Workers transport, `fetch` for DoH and `connect`
   for TCP and TLS. It is the only file that imports
   `cloudflare:sockets`, so the tests never load it.
