@@ -433,7 +433,7 @@ test("the front page is text for programs and HTML for browsers",
 		assert.doesNotMatch(body, /whēkau \(this one\)/);
 		assert.ok(body.indexOf("  korimako (this one)") <
 		    body.indexOf("  whēkau:"));
-		assert.match(body, /whēkau: the IETF's documents.*\n    https:\/\/whekau\.mcp\.strandkip\.nl\/mcp/);
+		assert.match(body, /whēkau: the IETF and IANA, for agents.*\n    https:\/\/whekau\.mcp\.strandkip\.nl\/mcp/);
 	}
 	const browser = "text/html,application/xhtml+xml,application/xml;" +
 	    "q=0.9,*/*;q=0.8";
