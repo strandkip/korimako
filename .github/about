@@ -14,6 +14,6 @@ agents: names in one call, `dns_audit`, which checks a delegation
 agents: from the root down, every server at every address, including
 agents: DNSSEC, and `dns_transfer`, which transfers a zone (AXFR), with
 agents: TSIG if needed. Streamable HTTP, no authentication, rate limited per
-agents: client address. It keeps no logs of queries or answers. A person
+agents: client address. It keeps no queries, answers or TSIG secrets. A person
 agents: adds it to an MCP client as a custom connector; you cannot add it
 agents: yourself.

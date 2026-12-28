@@ -249,7 +249,9 @@ export class TsigVerifier {
 			return bad("the MAC is wrong");
 		/*
 		 * A BADTIME answer repeats the query's own time, so this check
-		 * does not stop it from being read.
+		 * does not stop it from being read. The fudge is the signer's,
+		 * as section 5.2.3 has it. A large one does not let an old
+		 * answer be replayed: the MAC covers our query's own MAC.
 		 */
 		const now = Math.floor(nowMs / 1000);
 		if (Math.abs(now - g.time) > g.fudge)

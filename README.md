@@ -207,15 +207,14 @@ or send e-mail to jabley@strandkip.nl. The front page says the same.
 ## Privacy and retention
 
 korimako keeps no queries, no answers and no TSIG secrets. It does not
-log them, and
-Workers Logs are turned off in `wrangler.jsonc`. To hold
+log them, and Workers Logs are turned off in `wrangler.jsonc`. To hold
 `dns_query_many` to its limit, it holds the client's address and a count
 in memory until the minute ends, and never writes them to storage. What
 it does write there is three totals for the current hour, of audits, of
-questions and of transfers. Cloudflare keeps its usual request metrics for the account,
-which korimako cannot change. The
-resolver or server asked sees the query and the address of the
-Cloudflare data centre it came from.
+questions and of transfers. Cloudflare keeps its usual request metrics
+for the account, which korimako cannot change. The resolver or server
+asked sees the query and the address of the Cloudflare data centre it
+came from.
 
 ## Building and testing
 

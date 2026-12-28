@@ -164,6 +164,10 @@ class Ended extends Error {
 /* "1 record", "2 records" */
 const count = (n: number, what: string) => `${n} ${what}${n === 1 ? "" : "s"}`;
 
+/* Seconds since 1970; 48 bits of them can be past what Date can hold. */
+const clock = (s: number) => s <= 8.64e12 ?
+    new Date(s * 1000).toISOString() : `${s} s since 1970`;
+
 const sameBytes = (a: Uint8Array | undefined, b: Uint8Array | undefined) =>
     a !== undefined && b !== undefined && a.length === b.length &&
     a.every((x, i) => x === b[i]);
@@ -308,8 +312,8 @@ async function receive(t: Transport, r: TransferResult, query: Uint8Array,
 			if (c !== undefined && c.tsig !== null && c.tsig.error !== 0) {
 				r.tsigError = tsigErrorName(c.tsig.error);
 				if (c.tsig.error === 18 && c.tsig.other.length === 6)
-					r.tsigError += ", server time " +
-					    parseInt(hex(c.tsig.other), 16);
+					r.tsigError += ", the server's clock says " +
+					    clock(parseInt(hex(c.tsig.other), 16));
 			}
 			if (m.rcode !== 0) {
 				r.rcode = rcodeName(m.rcode);

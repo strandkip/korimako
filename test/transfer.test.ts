@@ -75,6 +75,7 @@ interface Signing {
 	sign?: (i: number) => boolean;
 	at?: (i: number) => number;
 	error?: number;
+	other?: number[];
 	length?: number;
 	key?: string;
 }
@@ -92,19 +93,21 @@ function signed(msgs: Uint8Array[], query: Uint8Array, s: Signing):
 		const at = s.at?.(i) ?? T0 / 1000;
 		const timers = [...time(at), ...u16(300)];
 		const owner = name(s.key ?? "transfer.key.");
+		const other = s.other ?? [];
 		const alg = name("hmac-sha256.");
 		const h = createHmac("sha256", Buffer.from(SECRET, "base64"))
 		    .update(Uint8Array.from([...u16(prior.length), ...prior]));
 		for (const x of since)
 			h.update(x);
 		h.update(Uint8Array.from(first ? [...owner, 0, 255, 0, 0, 0, 0,
-		    ...alg, ...timers, ...u16(s.error ?? 0), 0, 0] : timers));
+		    ...alg, ...timers, ...u16(s.error ?? 0), 0, other.length,
+		    ...other] : timers));
 		const mac = h.digest().subarray(0, s.length ?? 32);
 		first = false;
 		prior = mac;
 		since = [];
 		const rdata = [...alg, ...timers, ...u16(mac.length), ...mac,
-		    m[0], m[1], ...u16(s.error ?? 0), 0, 0];
+		    m[0], m[1], ...u16(s.error ?? 0), 0, other.length, ...other];
 		const out = Uint8Array.from([...m, ...owner, 0, 250, 0, 255, 0,
 		    0, 0, 0, ...u16(rdata.length), ...rdata]);
 		out[11]++;
@@ -444,10 +447,17 @@ test("nothing is shown that a signature does not cover", async () => {
 });
 
 test("TSIG errors are named", async () => {
-	const time18 = await call(serve({ msgs: [message([], { rcode: 9 })],
-	    signing: { error: 18 } }).t, KEY);
-	assert.equal(time18.error, false);
-	assert.match(time18.text, /answered NOTAUTH \(TSIG BADTIME\)$/m);
+	for (const [other, says] of [
+		[time(T0 / 1000 + 900), "2026-12-28T21:15:00.000Z"],
+		/* More than a Date can hold. */
+		[new Array(6).fill(255), "281474976710655 s since 1970"],
+	] as [number[], string][]) {
+		const r = await call(serve({ msgs: [message([], { rcode: 9 })],
+		    signing: { error: 18, other } }).t, KEY);
+		assert.equal(r.error, false);
+		assert.ok(r.text.includes("answered NOTAUTH (TSIG BADTIME, the " +
+		    `server's clock says ${says})\n`), r.text);
+	}
 	const plain = await call(serve({ msgs: [message([], { rcode: 5 })] }).t,
 	    KEY);
 	assert.match(plain.text, /REFUSED, in a message that is not signed$/m);
