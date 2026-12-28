@@ -56,6 +56,14 @@ export interface Transport {
 	 */
 	tcpMany?(address: string, port: number, queries: Uint8Array[],
 	    timeoutMs: number): Promise<(Uint8Array | Error)[]>;
+	/*
+	 * Sends one query over TCP and gives every message that comes back
+	 * until the server closes the connection or the caller stops. Each
+	 * must arrive whole within timeoutMs. Optional: only dns_transfer
+	 * needs it.
+	 */
+	tcpMessages?(address: string, port: number, query: Uint8Array,
+	    timeoutMs: number): AsyncIterable<Uint8Array>;
 	random16(): number;
 	now(): number;
 }
@@ -193,6 +201,32 @@ async function addressOf(t: Transport, host: string): Promise<string> {
 	throw new DnsInputError(`server ${host} has no A or AAAA records`);
 }
 
+/*
+ * Where to connect for a server given by address or by name. A name's
+ * first address is used.
+ */
+export async function serverAddress(t: Transport, server: string):
+    Promise<{ name?: string; address: string }> {
+	const s = server.trim().replace(/^\[(.*)\]$/, "$1");
+	if (isIPv4(s) || isIPv6(s))
+		return { address: s };
+	return { name: nameText(parseName(s)), address: await addressOf(t, s) };
+}
+
+/*
+ * The port argument. Only the protocol's own port or an unprivileged
+ * one, so that the tool cannot be used to poke at other services.
+ */
+export function serverPort(v: unknown, dflt: number): number {
+	if (v === undefined || v === null)
+		return dflt;
+	if (typeof v !== "number" || !Number.isInteger(v) ||
+	    !(v === dflt || (v >= 1024 && v <= 65535)))
+		throw new DnsInputError(
+		    `port must be ${dflt}, or from 1024 to 65535`);
+	return v;
+}
+
 export async function runQuery(t: Transport, args: QueryArgs):
     Promise<QueryResult> {
 	const nameArg = str(args.name, "name");
@@ -205,7 +239,8 @@ export async function runQuery(t: Transport, args: QueryArgs):
 		throw new DnsInputError(`unknown type ${typeArg}`);
 	if (type === 251 || type === 252)
 		throw new DnsInputError(
-		    "zone transfers (AXFR and IXFR) are not supported");
+		    "dns_query does not do zone transfers; use dns_transfer " +
+		    "for AXFR");
 	const classArg = str(args.class, "class") ?? "IN";
 	const klass = classNumber(classArg);
 	if (klass === undefined)
@@ -237,13 +272,7 @@ export async function runQuery(t: Transport, args: QueryArgs):
 		if (transport === "https")
 			throw new DnsInputError(
 			    "port does not apply to https; DoH uses 443");
-		const ok = transport === "tls" ? 853 : 53;
-		if (typeof args.port !== "number" || !Number.isInteger(args.port) ||
-		    !(args.port === ok || (args.port >= 1024 &&
-		    args.port <= 65535)))
-			throw new DnsInputError(
-			    `port must be ${ok}, or from 1024 to 65535`);
-		port = args.port;
+		port = serverPort(args.port, port);
 	}
 
 	/* RFC 8484 section 4.1: ID 0 over DoH, for caches. */
@@ -285,9 +314,7 @@ export async function runQuery(t: Transport, args: QueryArgs):
 	} else {
 		const s = serverArg.trim().replace(/^\[(.*)\]$/, "$1");
 		let address: string;
-		if (isIPv4(s) || isIPv6(s))
-			address = s;
-		else if (transport === "tls") {
+		if (transport === "tls" && !isIPv4(s) && !isIPv6(s)) {
 			/*
 			 * The certificate is checked against the name, so
 			 * connect() is given the name and finds the address.
@@ -295,8 +322,10 @@ export async function runQuery(t: Transport, args: QueryArgs):
 			result.server.name = nameText(parseName(s));
 			address = s.replace(/\.$/, "");
 		} else {
-			result.server.name = nameText(parseName(s));
-			address = await addressOf(t, s);
+			const a = await serverAddress(t, s);
+			address = a.address;
+			if (a.name !== undefined)
+				result.server.name = a.name;
 		}
 		result.server.port = port;
 		start = t.now();

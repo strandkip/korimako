@@ -131,7 +131,7 @@ test("notifications get 202 and no body", async () => {
 	assert.equal(await res.text(), "");
 });
 
-test("tools/list offers the three tools", async () => {
+test("tools/list offers the four tools", async () => {
 	const { t } = fake();
 	const res = await rpc(t, { jsonrpc: "2.0", id: "x",
 	    method: "tools/list" });
@@ -139,7 +139,7 @@ test("tools/list offers the three tools", async () => {
 	    { name: string; annotations: { readOnlyHint: boolean } }[] } };
 	assert.equal(j.id, "x");
 	assert.deepEqual(j.result.tools.map((x) => x.name),
-	    ["dns_query", "dns_query_many", "dns_audit"]);
+	    ["dns_query", "dns_query_many", "dns_audit", "dns_transfer"]);
 	assert.ok(j.result.tools.every((x) => x.annotations.readOnlyHint));
 });
 

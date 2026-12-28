@@ -22,6 +22,7 @@
 /* The Transport for the Workers runtime: fetch() for DoH, connect() for TCP. */
 
 import { connect } from "cloudflare:sockets";
+import { Frames } from "./frames.ts";
 import type { Transport } from "./query.ts";
 import { NetError, failed, timedOut } from "./reach.ts";
 
@@ -215,10 +216,71 @@ async function pipelined(address: string, port: number,
 	return out as (Uint8Array | Error)[];
 }
 
+/* One query, and every message that answers it (Transport.tcpMessages). */
+async function* messages(address: string, port: number, query: Uint8Array,
+    timeoutMs: number): AsyncGenerator<Uint8Array> {
+	const hostname = address.includes(":") ? `[${address}]` : address;
+	const where = `${hostname}:${port}`;
+	const socket = connect({ hostname, port },
+	    { secureTransport: "off", allowHalfOpen: false });
+	let open = false;
+	const within = async <T>(work: Promise<T>): Promise<T> => {
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const timeout = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => reject(timedOut(where, timeoutMs,
+			    open)), timeoutMs);
+		});
+		work.catch(() => {});
+		try {
+			return await Promise.race([work, timeout]);
+		} catch (e) {
+			throw e instanceof NetError ? e :
+			    failed(e, false, address, port, where, open);
+		} finally {
+			clearTimeout(timer);
+		}
+	};
+	try {
+		await within((async () => {
+			await socket.opened;
+			open = true;
+			const framed = new Uint8Array(query.length + 2);
+			framed[0] = query.length >> 8;
+			framed[1] = query.length & 0xff;
+			framed.set(query, 2);
+			const writer = socket.writable.getWriter();
+			await writer.write(framed);
+			writer.releaseLock();
+		})());
+		const reader = socket.readable.getReader();
+		const frames = new Frames();
+		for (;;) {
+			/* The time is for the whole message, not for each read. */
+			const msg = await within((async () => {
+				for (;;) {
+					const m = frames.next();
+					if (m !== undefined)
+						return m;
+					const { value, done } = await reader.read();
+					if (done)
+						return null;
+					frames.push(value);
+				}
+			})());
+			if (msg === null)
+				return;
+			yield msg;
+		}
+	} finally {
+		socket.close().catch(() => {});
+	}
+}
+
 export const workersTransport: Transport = {
 	doh,
 	tcp: (a, p, q, t) => stream(a, p, q, t, false),
 	tcpMany: pipelined,
+	tcpMessages: messages,
 	tls: (a, p, q, t) => stream(a, p, q, t, true),
 	random16: () => crypto.getRandomValues(new Uint16Array(1))[0],
 	now: () => Date.now(),

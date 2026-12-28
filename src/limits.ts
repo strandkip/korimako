@@ -56,3 +56,21 @@ export const MANY = {
 	chars: 50000,
 	answerChars: 10000,
 };
+
+/* dns_transfer calls per client address, per minute (TRANSFER_LIMITER). */
+export const TRANSFERS_PER_MINUTE = 6;
+
+/* dns_transfer calls for the whole service, per hour (counter.ts). */
+export const TRANSFERS_PER_HOUR = 300;
+
+/* One dns_transfer (transfer.ts). */
+export const TRANSFER = {
+	/* Reading stops after the message that passes either of these. */
+	octets: 16 * 1024 * 1024,
+	timeMs: 25000,
+	/* The longest wait for a connection, and for each whole message. */
+	messageMs: 10000,
+	/* Characters of records in a reply, unless max_chars says more. */
+	chars: 50000,
+	charsMax: 5000000,
+};

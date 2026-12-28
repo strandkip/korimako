@@ -23,7 +23,8 @@
 /*
  * The Durable Objects. AuditCounter counts dns_audit for the whole
  * service: one object, one fixed hourly window, holding the hour and a
- * count and nothing else. QuestionCounter does the same for the
+ * count and nothing else. Another object of the same class counts
+ * dns_transfer. QuestionCounter does the same for the
  * questions of dns_query_many, and counts them for each client address
  * by the minute, in memory only. Like net.ts, this is the only file that imports its runtime module, so
  * the tests never load it.

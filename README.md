@@ -14,7 +14,7 @@ answer.
 
 ## What it does
 
-It offers three tools. `dns_query` works like `dig`:
+It offers four tools. `dns_query` works like `dig`:
 
 | Argument   | Default      | Meaning |
 |------------|--------------|---------|
@@ -68,7 +68,7 @@ Worker also cannot open TCP to Cloudflare's own addresses, so neither
 When a connection to any other address fails before it opens, the error
 says that nothing there accepted a TCP connection on that port.
 
-Zone transfers are not supported.
+For zone transfers, see `dns_transfer` below.
 
 ## Lists of names
 
@@ -132,8 +132,56 @@ response.
 Name servers on Cloudflare's addresses cannot be reached from a
 Worker; those zones are asked through 1.1.1.1 and marked as not
 authoritative. Audits are limited to six a minute per client, one per
-request (or one `dns_query_many`), and 500 an hour for the whole service. See
+request (or one `dns_query_many` or `dns_transfer`), and 500 an hour for the whole service. See
 [decision 0005](docs/decisions/0005-dns-audit.md).
+
+## Zone transfers
+
+`dns_transfer` transfers a whole zone from a name server with AXFR
+(RFC 5936), over TCP, as `dig AXFR` does.
+
+| Argument    | Default       | Meaning |
+|-------------|---------------|---------|
+| `zone`      | (required)    | The zone to transfer. |
+| `server`    | (required)    | The server to ask, by address or name. |
+| `port`      | `53`          | 53, or from 1024 to 65535. |
+| `key_name`  |               | The TSIG key's name, as the server has it. |
+| `secret`    |               | The TSIG key's secret, in base64. |
+| `algorithm` | `hmac-sha256` | `hmac-sha1`, `hmac-sha256`, `hmac-sha384` or `hmac-sha512`. |
+| `types`     | all           | Show only records of these types. |
+| `offset`    | `0`           | How many records to pass over before the first one shown. |
+| `max_chars` | `50000`       | The most characters of records to return, up to 5,000,000. |
+| `edns`      | `true`        | Send an OPT record, so that a refusal can carry an Extended DNS Error. |
+| `format`    | `text`        | `text` or `json`. |
+
+The reply starts with whether the transfer is complete, the serial, and
+how many records of each type there are. The records follow, and as text
+the whole reply is a master file, since everything else in it is a
+comment. A server that refuses is not an error of the tool: the reply
+gives its RCODE, and any TSIG error or Extended DNS Error.
+
+With `key_name` and `secret`, the query is signed with TSIG (RFC 8945)
+and every signature in the answer is checked. No record is shown that a
+good signature does not cover. TSIG proves who is talking but hides
+nothing: the zone crosses the network in the clear, though the secret
+does not.
+
+**About the secret.** It goes to korimako over HTTPS, is used for that
+one call, and is not kept or logged. But it is part of the conversation
+with your agent, and stays there. Use a key made for the purpose, which
+can transfer that zone and do nothing else, and retire it when you are
+done.
+
+A zone may be up to 16 MB as transferred, and take up to 25 seconds;
+past either, the reply has what arrived and says it is incomplete. To see
+more of a long zone, call again with the `offset` that the reply gives.
+Nothing is kept between calls, so that transfers the zone again: compare
+the serials. Each client address may make six transfers a minute, one
+per request, and the whole service 300 an hour.
+
+There is no IXFR, and no transfer over TLS (RFC 9103), which needs an
+ALPN token that a Worker cannot send. See
+[decision 0007](docs/decisions/0007-zone-transfers.md).
 
 ## Using it
 
@@ -158,15 +206,15 @@ or send e-mail to jabley@strandkip.nl. The front page says the same.
 
 ## Privacy and retention
 
-korimako keeps no queries and no answers. It does not log them, and
-Workers Logs are turned off in `wrangler.jsonc`. To hold
+korimako keeps no queries, no answers and no TSIG secrets. It does not
+log them, and Workers Logs are turned off in `wrangler.jsonc`. To hold
 `dns_query_many` to its limit, it holds the client's address and a count
 in memory until the minute ends, and never writes them to storage. What
-it does write there is two totals for the current hour, of audits and of
-questions. Cloudflare keeps its usual request metrics for the account,
-which korimako cannot change. The
-resolver or server asked sees the query and the address of the
-Cloudflare data centre it came from.
+it does write there is three totals for the current hour, of audits, of
+questions and of transfers. Cloudflare keeps its usual request metrics
+for the account, which korimako cannot change. The resolver or server
+asked sees the query and the address of the Cloudflare data centre it
+came from.
 
 ## Building and testing
 

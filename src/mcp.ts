@@ -27,12 +27,15 @@
 
 import type { Grant } from "./allowance.ts";
 import { LIMITS, auditArgs, auditText, compact, runAudit } from "./audit.ts";
-import { MANY } from "./limits.ts";
+import { MANY, TRANSFER, TRANSFERS_PER_HOUR, TRANSFERS_PER_MINUTE } from
+    "./limits.ts";
 import { manyArgs, renderMany, runMany } from "./many.ts";
 import { digText } from "./present.ts";
 import {
 	RESOLVERS, type Transport, runQuery, toJSON, toWire,
 } from "./query.ts";
+import { renderTransfer, runTransfer, transferArgs } from "./transfer.ts";
+import { DEFAULT_ALGORITHM, TSIG_ALGORITHMS } from "./tsig.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
 
 export const VERSION = "0.1.0";
@@ -50,7 +53,8 @@ const INSTRUCTIONS = "korimako makes DNS queries on your behalf, for " +
     "each. Use dns_audit to check a " +
     "delegation from the root down: it asks every authoritative " +
     "server at every address, validates DNSSEC, and lists what is " +
-    "broken or inconsistent.";
+    "broken or inconsistent. Use dns_transfer to transfer a whole zone " +
+    "(AXFR) from a server that allows it, with a TSIG key if it needs one.";
 
 export const TOOLS = [
 	{
@@ -67,7 +71,7 @@ export const TOOLS = [
 		    "port 53 by default, or over DoT or DoH with transport. " +
 		    "Set " +
 		    "dnssec to get RRSIG and other DNSSEC records (the DO " +
-		    "bit). Zone transfers are not supported.",
+		    "bit). For a zone transfer, use dns_transfer.",
 		inputSchema: {
 			type: "object",
 			properties: {
@@ -261,6 +265,84 @@ export const TOOLS = [
 			openWorldHint: true,
 		},
 	},
+	{
+		name: "dns_transfer",
+		title: "DNS zone transfer",
+		description: "Transfer a zone from a name server with AXFR " +
+		    "(RFC 5936), over TCP, like dig AXFR. Give zone and " +
+		    "server. If the server wants a TSIG signature (RFC 8945), " +
+		    "give key_name, secret and algorithm too: the query is " +
+		    "signed, the answer's signatures are checked, and no " +
+		    "record is shown that they do not cover. A refusal is " +
+		    "reported with its RCODE and any TSIG or Extended DNS " +
+		    "Error. The answer starts with whether the transfer is " +
+		    "complete, the SOA serial and the number of records of " +
+		    "each type, then gives the records as a master file, up " +
+		    `to ${TRANSFER.chars} characters by default; types shows ` +
+		    "only some types, and offset carries on from an earlier " +
+		    `call. Limits: ${TRANSFER.octets / 1048576} MB and ` +
+		    `${TRANSFER.timeMs / 1000} s for each transfer, ` +
+		    `${TRANSFERS_PER_MINUTE} transfers a minute per client ` +
+		    `address, and ${TRANSFERS_PER_HOUR} an hour for the whole ` +
+		    "service. Servers on Cloudflare's own addresses cannot be " +
+		    "reached. IXFR and transfers over TLS are not supported.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				zone: { type: "string", description:
+				    "The zone to transfer, e.g. example.com." },
+				server: { type: "string", description:
+				    "The name server to ask, by IPv4 or IPv6 " +
+				    "address or by name. A name's first address " +
+				    "is used." },
+				port: { type: "integer", description:
+				    "The port: 53 by default, or from 1024 to " +
+				    "65535." },
+				key_name: { type: "string", description:
+				    "The TSIG key's name, exactly as the server " +
+				    "has it. Needed with secret." },
+				secret: { type: "string", description:
+				    "The TSIG key's secret, in base64. It is used " +
+				    "for this call and not kept or logged, but it " +
+				    "passes through korimako and stays in your " +
+				    "conversation, so use a key that allows " +
+				    "transfers and nothing else. Do not ask " +
+				    "a person for a secret they have not offered." },
+				algorithm: { type: "string", enum: TSIG_ALGORITHMS,
+				    description: "The TSIG key's algorithm. " +
+				    `Defaults to ${DEFAULT_ALGORITHM}.` },
+				types: { type: "array", items: { type: "string" },
+				    minItems: 1, description:
+				    "Show only records of these types, e.g. " +
+				    "[\"NS\", \"DS\"]. The whole zone is still " +
+				    "transferred and counted. Default all." },
+				offset: { type: "integer", minimum: 0, description:
+				    "How many records to pass over before the " +
+				    "first one shown, as an earlier answer " +
+				    "said. Default 0." },
+				max_chars: { type: "integer", minimum: 1,
+				    maximum: TRANSFER.charsMax, description:
+				    "The most characters of records to return. " +
+				    `Default ${TRANSFER.chars}. More is for ` +
+				    "programs that call korimako themselves." },
+				edns: { type: "boolean", description:
+				    "Include an EDNS OPT record, so that a " +
+				    "refusal can be explained. Default true; try " +
+				    "false if the server answers FORMERR." },
+				format: { type: "string", enum: ["text", "json"],
+				    description: "text (default) or json." },
+			},
+			required: ["zone", "server"],
+			additionalProperties: false,
+		},
+		annotations: {
+			title: "DNS zone transfer",
+			readOnlyHint: true,
+			destructiveHint: false,
+			idempotentHint: true,
+			openWorldHint: true,
+		},
+	},
 ];
 
 /* What a tools/call needs from the Worker beyond the network. */
@@ -268,6 +350,8 @@ export interface CallContext {
 	colo?: string;
 	/* Returns an error message if this audit may not run now. */
 	admitAudit?: () => Promise<string | null>;
+	/* The same for a zone transfer. */
+	admitTransfer?: () => Promise<string | null>;
 	/*
 	 * Asks to send this many questions. Returns how many may go, or an
 	 * error message.
@@ -316,6 +400,8 @@ async function callTool(t: Transport, params: unknown,
 		return callAudit(t, args, ctx);
 	if (tool.name === "dns_query_many")
 		return callMany(t, args, ctx);
+	if (tool.name === "dns_transfer")
+		return callTransfer(t, args, ctx);
 	const format = args.format ?? "dig";
 	if (format !== "dig" && format !== "json" && format !== "wire")
 		return toolError("format must be dig, json or wire");
@@ -388,6 +474,31 @@ async function callAudit(t: Transport, args: { [k: string]: unknown },
 		return { content: [{ type: "text", text }], isError: false };
 	} catch (e) {
 		if (e instanceof DnsInputError)
+			return toolError(e.message);
+		throw e;
+	}
+}
+
+async function callTransfer(t: Transport, args: { [k: string]: unknown },
+    ctx: CallContext) {
+	try {
+		/* Check the arguments before spending an admission. */
+		const a = transferArgs(args);
+		const refused = ctx.admitTransfer ? await ctx.admitTransfer() :
+		    null;
+		if (refused !== null)
+			return toolError(refused);
+		const r = await runTransfer(t, a);
+		/* A refusal is an answer: the tool did what was asked. */
+		return { content: [{ type: "text", text: renderTransfer(r) }],
+		    isError: r.outcome === "failed" };
+	} catch (e) {
+		if (e instanceof DnsInputError)
+			return toolError(e.message);
+		if (e instanceof DnsParseError)
+			return toolError("could not parse the server's address " +
+			    `records: ${e.message}`);
+		if (e instanceof Error && e.name === "NetError")
 			return toolError(e.message);
 		throw e;
 	}

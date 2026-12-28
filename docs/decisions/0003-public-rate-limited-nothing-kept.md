@@ -11,7 +11,9 @@ queries, answers or addresses are logged or kept: Workers Logs are off,
 and nothing is written anywhere. There are no adverts and no payments.
 
 Direct queries to a named server may only go to port 53 or to ports
-from 1024 up, and zone transfers are refused.
+from 1024 up, and zone transfers are refused. (Since
+[0007](0007-zone-transfers.md), `dns_transfer` makes them, within its
+own limits.)
 
 ## Reason
 

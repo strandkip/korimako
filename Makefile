@@ -37,7 +37,8 @@ test:
 regress: test
 
 fuzz:
-	KORIMAKO_FUZZ=$(FUZZ) $(NODE) $(TESTFLAGS) test/fuzz.test.ts
+	KORIMAKO_FUZZ=$(FUZZ) $(NODE) $(TESTFLAGS) \
+	    test/fuzz.test.ts test/transfer.test.ts
 
 typecheck:
 	npx tsc --noEmit
