@@ -32,8 +32,8 @@ import { MANY } from "./limits.ts";
 import { recordLine } from "./present.ts";
 import { DEFAULT_RESOLVER, type QueryResult, RESOLVERS, type Transport,
     ednsOption, headerFlags, runQuery, toJSON } from "./query.ts";
-import { DnsInputError, DnsParseError, nameText, parseName } from
-    "./wire.ts";
+import { DnsInputError, DnsParseError, type Message, nameText, parseName }
+    from "./wire.ts";
 
 interface Question {
 	name: string;
@@ -98,7 +98,8 @@ export function manyArgs(args: { [k: string]: unknown }): ManyArgs {
 			throw new DnsInputError(`unknown type ${s}`);
 		if (n === 251 || n === 252)
 			throw new DnsInputError(
-			    "zone transfers (AXFR and IXFR) are not supported");
+			    "zone transfers do not go through a resolver; use " +
+			    "dns_transfer for AXFR");
 		types.add(typeName(n));
 	}
 	const resolver = args.resolver ?? DEFAULT_RESOLVER;
@@ -199,13 +200,13 @@ export function nextCalls(left: Question[]): Next[] {
 }
 
 /* Text from the network, kept to its own line. */
-function oneLine(s: string): string {
+export function oneLine(s: string): string {
 	return s.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " ");
 }
 
-function edes(r: QueryResult): string[] {
+export function edes(m: Message): string[] {
 	const out: string[] = [];
-	for (const o of r.message.edns?.options ?? []) {
+	for (const o of m.edns?.options ?? []) {
 		if (o.code !== 15)
 			continue;
 		const e = ednsOption(o.code, o.data);
@@ -224,7 +225,7 @@ function answerText(a: Answer): string {
 	const m = a.result.message;
 	const head = [rcodeName(m.rcode) + (m.header.ad ? " ad" : ""),
 	    ...(m.answer.length === 0 ? ["no answer records"] : []),
-	    ...edes(a.result),
+	    ...edes(m),
 	    ...a.result.warnings.map((w) => `WARNING: ${oneLine(w)}`)];
 	return [q + head.join("; "), ...m.answer.map(recordLine)].join("\n");
 }
@@ -234,7 +235,7 @@ function answerJSON(a: Answer): unknown {
 		return { name: a.name, type: a.type, error: a.error };
 	const full = toJSON(a.result) as { answer: unknown[] };
 	const m = a.result.message;
-	const ede = edes(a.result);
+	const ede = edes(m);
 	return {
 		name: a.name, type: a.type, rcode: rcodeName(m.rcode),
 		flags: headerFlags(m), answer: full.answer,

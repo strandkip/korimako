@@ -340,7 +340,7 @@ test("one list per request, and none when the counter is away", async () => {
 	    message({ names: ["b.example"] }, 2)]) as Reply[];
 	assert.equal(two[0].result.isError, false);
 	assert.equal(two[1].result.isError, true);
-	assert.match(two[1].result.content[0].text, /only one dns_audit or dns_query_many/);
+	assert.match(two[1].result.content[0].text, /only one dns_audit, dns_query_many or dns_transfer/);
 	assert.deepEqual(w.asked, ["a.example/1"]);
 	const away: Env = { QUESTIONS: { idFromName: (x) => x, get: () => ({
 		take: (): Promise<Grant> => Promise.reject(new Error("away")),

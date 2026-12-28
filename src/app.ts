@@ -21,8 +21,8 @@
 
 /* HTTP routing, rate limiting and the request body limit. */
 
-import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX, MANY }
-    from "./limits.ts";
+import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX, MANY,
+    TRANSFERS_PER_HOUR, TRANSFERS_PER_MINUTE } from "./limits.ts";
 import type { Grant } from "./allowance.ts";
 import { VERSION, handleRpc } from "./mcp.ts";
 import { aboutHtml, aboutText, wantsHtml } from "./page.ts";
@@ -38,7 +38,11 @@ export interface Env {
 	/* Workers rate limiting bindings; absent in tests and wrangler dev. */
 	LIMITER?: RateLimit;
 	AUDIT_LIMITER?: RateLimit;
-	/* The service-wide audit counter, a Durable Object (counter.ts). */
+	TRANSFER_LIMITER?: RateLimit;
+	/*
+	 * The service-wide counters of audits and of transfers, two objects
+	 * of one Durable Object class (counter.ts).
+	 */
 	AUDITS?: {
 		idFromName(name: string): unknown;
 		get(id: unknown): { admit(limit: number): Promise<boolean> };
@@ -154,11 +158,13 @@ export async function handleRequest(req: Request, env: Env,
 	/*
 	 * Each audit is admitted on its own: at most one per request, so a
 	 * batch cannot multiply the subrequests, then the per-client and
-	 * service-wide limits. A list of questions counts as one of these
-	 * too, and is then charged by the question.
+	 * service-wide limits. A transfer is admitted the same way. A list of
+	 * questions counts as one of these too, and is then charged by the
+	 * question.
 	 */
 	let large = 0;
-	const ONE = "only one dns_audit or dns_query_many per request";
+	const ONE = "only one dns_audit, dns_query_many or dns_transfer per " +
+	    "request";
 	const admitAudit = async (): Promise<string | null> => {
 		if (++large > 1)
 			return ONE;
@@ -171,6 +177,20 @@ export async function handleRequest(req: Request, env: Env,
 		    "global")).admit(AUDITS_PER_HOUR)))
 			return `the service-wide limit of ${AUDITS_PER_HOUR} ` +
 			    `audits an hour is reached; try again later`;
+		return null;
+	};
+	const admitTransfer = async (): Promise<string | null> => {
+		if (++large > 1)
+			return ONE;
+		if (env.TRANSFER_LIMITER &&
+		    !(await env.TRANSFER_LIMITER.limit({ key })).success)
+			return "transfer rate limit exceeded: " +
+			    `${TRANSFERS_PER_MINUTE} a minute per client address; ` +
+			    "try again in a minute";
+		if (env.AUDITS && !(await env.AUDITS.get(env.AUDITS.idFromName(
+		    "transfers")).admit(TRANSFERS_PER_HOUR)))
+			return `the service-wide limit of ${TRANSFERS_PER_HOUR} ` +
+			    "transfers an hour is reached; try again later";
 		return null;
 	};
 	const counter = env.QUESTIONS?.get(env.QUESTIONS.idFromName("global"));
@@ -195,7 +215,7 @@ export async function handleRequest(req: Request, env: Env,
 	};
 	const cf = (req as { cf?: { colo?: unknown } }).cf;
 	const out = await handleRpc(t, body, { admitAudit, admitMany, giveBack,
-	    colo: typeof cf?.colo === "string" ? cf.colo : undefined });
+	    admitTransfer, colo: typeof cf?.colo === "string" ? cf.colo : undefined });
 	if (out === null)
 		return new Response(null, { status: 202 });
 	return json(out);
