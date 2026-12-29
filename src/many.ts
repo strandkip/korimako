@@ -31,7 +31,8 @@ import { rcodeName, typeName, typeNumber } from "./constants.ts";
 import { MANY } from "./limits.ts";
 import { recordLine } from "./present.ts";
 import { DEFAULT_RESOLVER, type QueryResult, RESOLVERS, Room,
-    type Transport, ednsOption, headerFlags, runQuery, toJSON } from "./query.ts";
+    type Transport, ednsOption, headerFlags, recordJSON, runQuery } from
+    "./query.ts";
 import { DnsInputError, DnsParseError, type Message, nameText, parseName }
     from "./wire.ts";
 
@@ -235,34 +236,37 @@ function failed(q: Question, error: string, format: Format): Answer {
 	    shown: errorText(q, error, format, "failed: ") };
 }
 
-/* One too long for any list says so, or it would be left for ever. */
+/*
+ * One too long for any list says so, or it would be left for ever. Its
+ * records are written out only until they are too long.
+ */
 function answered(q: Question, r: QueryResult, format: Format): Answer {
-	let shown = format === "json" ? JSON.stringify(answerJSON(q, r)) :
-	    answerText(q, r);
-	if (shown.length > MANY.answerChars)
+	const room = new Room(MANY.answerChars);
+	let shown = format === "json" ? JSON.stringify(answerJSON(q, r, room)) :
+	    answerText(q, r, room);
+	if (room.leftOut > 0 || shown.length > MANY.answerChars)
 		shown = errorText(q, `the answer is over ${MANY.answerChars} ` +
 		    "characters, too long for a list; ask for it with dns_query",
 		    format);
 	return { ...q, outcome: rcodeName(r.message.rcode), shown };
 }
 
-function answerText(q: Question, r: QueryResult): string {
+function answerText(q: Question, r: QueryResult, room: Room): string {
 	const m = r.message;
 	const head = [rcodeName(m.rcode) + (m.header.ad ? " ad" : ""),
 	    ...(m.answer.length === 0 ? ["no answer records"] : []),
 	    ...edes(m),
 	    ...r.warnings.map((w) => `WARNING: ${oneLine(w)}`)];
 	return [`; ${q.name} ${q.type}: ${head.join("; ")}`,
-	    ...new Room().fit(m.answer, recordLine)].join("\n");
+	    ...room.fit(m.answer, recordLine)].join("\n");
 }
 
-function answerJSON(q: Question, r: QueryResult): unknown {
-	const full = toJSON(r) as { answer: unknown[] };
+function answerJSON(q: Question, r: QueryResult, room: Room): unknown {
 	const m = r.message;
 	const ede = edes(m);
 	return {
 		name: q.name, type: q.type, rcode: rcodeName(m.rcode),
-		flags: headerFlags(m), answer: full.answer,
+		flags: headerFlags(m), answer: room.fit(m.answer, recordJSON),
 		...(ede.length ? { ede } : {}),
 		...(r.warnings.length ? { warnings: r.warnings } : {}),
 	};

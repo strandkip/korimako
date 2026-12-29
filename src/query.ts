@@ -443,13 +443,18 @@ function headerFlags(m: Message): string[] {
 }
 
 /*
- * Takes items, written out, until they come to ANSWER_CHARS characters,
+ * Takes items, written out, until they come to so many characters,
  * and counts the rest. Names repeated in a message make its text far
  * longer than it is.
  */
 export class Room {
 	leftOut = 0;
-	private chars = ANSWER_CHARS;
+	private readonly max: number;
+	private chars: number;
+
+	constructor(max = ANSWER_CHARS) {
+		this.max = this.chars = max;
+	}
 
 	fit<T, U>(items: T[], write: (x: T) => U): U[] {
 		const out: U[] = [];
@@ -473,21 +478,24 @@ export class Room {
 	note(): string | undefined {
 		return this.leftOut === 0 ? undefined : `${this.leftOut} ` +
 		    "questions, options or records left out: written out, they " +
-		    `pass ${ANSWER_CHARS} characters; ask with format wire for ` +
+		    `pass ${this.max} characters; ask with format wire for ` +
 		    "the whole message";
 	}
+}
+
+export function recordJSON(x: Message["answer"][number]) {
+	return {
+		name: x.name, ttl: x.ttl, class: className(x.class),
+		type: typeName(x.type), rdata: x.rdata,
+		...(x.fields ? { fields: x.fields } : {}),
+		...(x.malformed ? { malformed: x.malformed } : {}),
+	};
 }
 
 /* The result as plain JSON, with mnemonics instead of numbers. */
 export function toJSON(r: QueryResult): unknown {
 	const m = r.message;
 	const room = new Room();
-	const rr = (x: Message["answer"][number]) => ({
-		name: x.name, ttl: x.ttl, class: className(x.class),
-		type: typeName(x.type), rdata: x.rdata,
-		...(x.fields ? { fields: x.fields } : {}),
-		...(x.malformed ? { malformed: x.malformed } : {}),
-	});
 	const out = {
 		query: r.query,
 		server: r.server,
@@ -511,9 +519,9 @@ export function toJSON(r: QueryResult): unknown {
 		},
 		question: room.fit(m.question, (q) => ({ name: q.name,
 		    class: className(q.class), type: typeName(q.type) })),
-		answer: room.fit(m.answer, rr),
-		authority: room.fit(m.authority, rr),
-		additional: room.fit(m.additional, rr),
+		answer: room.fit(m.answer, recordJSON),
+		authority: room.fit(m.authority, recordJSON),
+		additional: room.fit(m.additional, recordJSON),
 	};
 	const note = room.note();
 	const warnings = note === undefined ? r.warnings :
