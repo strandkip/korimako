@@ -31,7 +31,7 @@ import { test } from "node:test";
 import { AUDITS_PER_HOUR, type Env, handleRequest } from "../src/app.ts";
 import { type AuditResult, auditText, runAudit } from "../src/audit.ts";
 import {
-	type Key, type Server, T, type ZoneSpec, Zone, dsFor, encodeResponse,
+	type Key, type RR, type Server, T, type ZoneSpec, Zone, dsFor, encodeResponse,
 	genKey, rd, world,
 } from "./world.ts";
 import { typeName } from "../src/constants.ts";
@@ -363,6 +363,104 @@ test("an NSEC3 proof that does not hold is shown failing", async () => {
 	assert.ok(codes(r).includes("denial-invalid"));
 	assert.equal(r.summary.validation, "bogus");
 	assert.ok(r.proofs.some((x) => x.result === "fails"));
+});
+
+/* Rebuild a response with its sections, or its RCODE, changed. */
+function rebuild(b: Uint8Array, f: (o: { rcode: number; answer: RR[];
+    authority: RR[]; additional: RR[] }) => void): Uint8Array {
+	const m = decodeMessage(b);
+	const rr = (x: Record): RR => ({ name: x.name, type: x.type,
+	    ttl: x.ttl, rdata: x.wire as Uint8Array });
+	const o = { rcode: m.rcode, answer: m.answer.map(rr),
+	    authority: m.authority.map(rr), additional: m.additional.map(rr) };
+	f(o);
+	return encodeResponse({ id: m.header.id, name: m.question[0].name,
+	    type: m.question[0].type }, { ...o, aa: m.header.aa, d: true });
+}
+
+/* Audit example.test. with both its servers' answers for www changed. */
+async function changed(f: Parameters<typeof rebuild>[1], o: Opts = {},
+    args = {}) {
+	const mangle = (b: Uint8Array, name: string, type: number) =>
+	    name === "www.example.test." && type !== T.DS ? rebuild(b, f) : b;
+	return audit({ ...o, exampleServers: { "192.0.2.21": { mangle },
+	    "198.51.100.22": { mangle } } }, args);
+}
+
+test("a signed answer sent with NXDOMAIN is not secure", async () => {
+	const r = await changed((o) => { o.rcode = 3; });
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("answer-mismatch"));
+	assert.match(r.summary.answer, /198\.51\.100\.80.*with NXDOMAIN \(not validated\)/);
+});
+
+test("a signed RRset of another type is no answer", async () => {
+	const other = await new Zone({ apex: "example.test.", keys:
+	    [keys.example], records: [
+		["example.test.", T.SOA, 3600, rd.SOA("ns1.example.test.", 1)],
+		["www.example.test.", T.AAAA, 300, rd.AAAA("2001:db8::80")],
+	    ] }).sign({ apex: "example.test.", records: [] });
+	const r = await changed((o) => {
+		o.answer = other.withSigs("www.example.test.", T.AAAA, true);
+	});
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("answer-mismatch"));
+});
+
+test("unsigned records beside a signed CNAME are marked", async () => {
+	const extra: Opts["extra"] = [["alias.example.test.", T.CNAME, 300,
+	    rd.CNAME("www.elsewhere.test.")]];
+	const mangle = (b: Uint8Array, name: string) =>
+	    name === "alias.example.test." ? rebuild(b, (o) => {
+		if (o.answer.length > 0)
+			o.answer.push({ name: "www.elsewhere.test.", type: T.A,
+			    ttl: 300, rdata: rd.A("203.0.113.9") });
+	    }) : b;
+	const r = await audit({ extra, exampleServers: { "192.0.2.21":
+	    { mangle }, "198.51.100.22": { mangle } } },
+	    { name: "alias.example.test" });
+	assert.equal(r.summary.validation, "secure",
+	    JSON.stringify(r.findings, null, 1));
+	assert.match(r.summary.answer, /CNAME www\.elsewhere\.test\.; www/);
+	assert.match(r.summary.answer, /A 203\.0\.113\.9 \(not validated\)/);
+});
+
+test("records for another name are no answer", async () => {
+	const r = await changed((o) => {
+		o.answer = [];
+		o.answer.push({ name: "x.example.test.", type: T.A, ttl: 300,
+		    rdata: rd.A("203.0.113.9") });
+	});
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("answer-mismatch"));
+});
+
+test("a DS of another class is not trusted", async () => {
+	const w = await build({ exampleKeys: [keys.other], exampleDS:
+	    [await dsFor("example.test.", keys.example)] });
+	const ds = await dsFor("example.test.", keys.other);
+	const mangle = (b: Uint8Array) => {
+		if (!decodeMessage(b).authority.some((x) => x.type === T.DS) &&
+		    !decodeMessage(b).answer.some((x) => x.type === T.DS))
+			return b;
+		const out = rebuild(b, (o) => {
+			const s = o.answer.some((x) => x.type === T.DS) ?
+			    o.answer : o.authority;
+			s.push({ name: "example.test.", type: T.DS, ttl: 3600,
+			    rdata: ds });
+		});
+		/* The class is 8 octets before the RDATA. */
+		const at = Buffer.from(out).indexOf(Buffer.from(ds));
+		assert.equal(out[at - 7], 1);
+		out[at - 7] = 3;
+		return out;
+	};
+	for (const a of ["192.0.2.11", "198.51.100.12"])
+		w.servers[a].mangle = mangle;
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, w.opts);
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("ds-no-key"));
 });
 
 test("NXDOMAIN with an NSEC proof is secure", async () => {

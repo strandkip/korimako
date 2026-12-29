@@ -30,8 +30,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { keyTag } from "../src/rdata.ts";
-import { decodeMessage } from "../src/wire.ts";
+import { decodeRdata, keyTag } from "../src/rdata.ts";
+import { DnsParseError, decodeMessage } from "../src/wire.ts";
 
 interface Fixture { src: string; type: number; hex: string; dnspython: string }
 
@@ -137,4 +137,15 @@ test("HTTPS parameters are taken apart", () => {
 		{ key: "ipv4hint", value: ["192.0.2.1", "192.0.2.2"] },
 		{ key: "ipv6hint", value: ["2001:db8::1"] },
 	]);
+});
+
+test("a CAA tag that is not letters and digits is malformed", () => {
+	const caa = (tag: string) => {
+		const t = new TextEncoder().encode(tag);
+		return decodeRdata(Uint8Array.from([0, t.length, ...t, 0x78]), 0,
+		    3 + t.length, 257, 1);
+	};
+	assert.equal(caa("issue").text, '0 issue "x"');
+	for (const bad of ["a\nb", "a b", "\u00e9", "a;"])
+		assert.throws(() => caa(bad), DnsParseError);
 });
