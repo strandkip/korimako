@@ -51,16 +51,25 @@ The ID is not secret, but it is not worth publishing either.
 
 ## 4. Give the token to GitHub
 
-1. Open https://github.com/strandkip/korimako/settings/secrets/actions.
-   (The long way: the repository's **Settings** tab, then **Secrets and
-   variables**, then **Actions** on the left.)
-2. Stay on the **Secrets** tab.
-3. On the **Secrets** tab, click **New repository secret**. Name it
-   `CLOUDFLARE_API_TOKEN`, paste the token from step 3 into **Secret**,
+1. Open https://github.com/strandkip/korimako/settings/environments. (The
+   long way: the repository's **Settings** tab, then **Environments** on
+   the left.)
+2. Click **New environment**, name it `production`, and click **Configure
+   environment**.
+3. Under **Deployment branches and tags**, choose **Selected branches and
+   tags**, click **Add deployment branch or tag rule**, leave the type as
+   **Branch**, enter `main`, and click **Add rule**. Without it, a
+   workflow on any branch could use the token.
+4. Under **Environment secrets**, click **Add environment secret**. Name
+   it `CLOUDFLARE_API_TOKEN`, paste the token from step 3 into the value,
    and click **Add secret**.
-4. Click **New repository secret** again. Name it
+5. Click **Add environment secret** again. Name it
    `CLOUDFLARE_ACCOUNT_ID`, paste the account ID from step 2, and click
    **Add secret**.
+
+If https://github.com/strandkip/korimako/settings/secrets/actions still
+has repository secrets with these names, delete them once a deploy has
+worked: a workflow on any branch can use those.
 
 While you are in **Settings**, open **Actions**, then **General**, and
 check that **Actions permissions** allows actions from GitHub itself.
@@ -78,7 +87,7 @@ organisation's **Settings**, **Actions**, **General**.
    step. Near the end it prints the URL it deployed to.
 
 If **deploy** fails with an authentication error, check the two
-secrets. If it complains about the `ratelimits` binding, tell the
+secrets of the `production` environment. If it complains about the `ratelimits` binding, tell the
 agent working on korimako, which can deploy without it for now.
 
 ## 6. Check that it answers
