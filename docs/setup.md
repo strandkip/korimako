@@ -86,9 +86,10 @@ organisation's **Settings**, **Actions**, **General**.
 3. Click the run, then **deploy**, then the **Run npx wrangler deploy**
    step. Near the end it prints the URL it deployed to.
 
-If **deploy** fails with an authentication error, check the two
-secrets of the `production` environment. If it complains about the `ratelimits` binding, tell the
-agent working on korimako, which can deploy without it for now.
+If **deploy** fails with an authentication error, check the two secrets
+of the `production` environment. If it complains about the `ratelimits`
+binding, tell the agent working on korimako, which can deploy without it
+for now.
 
 ## 6. Check that it answers
 
