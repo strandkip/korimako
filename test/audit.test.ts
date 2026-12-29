@@ -597,7 +597,7 @@ test("a zone whose signatures keep failing is not checked for ever", async () =>
 		    ...[...Array(200).keys()].map(bad)); }) : b;
 	const x = await runAudit(w2.t, { name: "www.example.test",
 	    families: ["ipv4"] }, { ...w2.opts, limits: { failedChecks: 50 } });
-	assert.ok(codes(x).includes("too-many-failures"));
+	assert.equal(codes(x).filter((c) => c === "too-many-failures").length, 1);
 	assert.equal(x.summary.validation, "bogus");
 });
 
