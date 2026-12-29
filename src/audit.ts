@@ -43,7 +43,7 @@ import {
 	dsMatches, isSubdomain, lowerName, ownerOf, parseDNSKEY, parseDS,
 	parseNSEC, parseNSEC3, parseRRSIG, proveNSEC, proveNSEC3,
 	proveWildcard, rsaBits, sameName, serialCompare, sigWindow,
-	signedData, verifySig,
+	signedData, signedLabels, verifySig,
 } from "./dnssec.ts";
 import { RESOLVERS, type Transport, isIPv6 } from "./query.ts";
 import {
@@ -75,6 +75,11 @@ export const LIMITS = {
 	findingChars: 4000,
 	evidenceChars: 2000000,
 	expiringSeconds: 4 * 86400,
+	/* Keys with one tag and algorithm to try for one RRSIG, and checks
+	 * that may fail in one zone before no more are made there: a zone can
+	 * be built to need a great many. */
+	sameTag: 4,
+	failedChecks: 1000,
 };
 
 const T = {
@@ -155,8 +160,9 @@ interface Rec {
 	/* Filled in by validation: NSEC and NSEC3 records whose RRSIGs held. */
 	nsec?: NSEC[];
 	nsec3?: NSEC3[];
-	/* RRsets in this response that validated, by "owner/type". */
-	valid?: Set<string>;
+	/* RRsets in this response that validated, by "owner/type", each with
+	 * the label count of an RRSIG that held. */
+	valid?: Map<string, number>;
 	state?: State;
 }
 
@@ -172,6 +178,7 @@ interface Zone {
 	state?: State;
 	keys: DNSKEY[];
 	algorithms: Set<number>;
+	failedChecks: number;
 	dsSeen: DS[];
 	done: Set<string>;
 }
@@ -378,7 +385,7 @@ class Audit {
 		const z: Zone = {
 			name: lowerName(name), text: nameText(name), parent,
 			servers: [], partial: false, mode: "sampled", viaResolver: false,
-			hidden: false, keys: [], algorithms: new Set(),
+			hidden: false, keys: [], algorithms: new Set(), failedChecks: 0,
 			dsSeen: [], done: new Set(),
 		};
 		this.zones.push(z);
@@ -1615,7 +1622,7 @@ class Audit {
 		const m = r.msg;
 		if (m === undefined || r.apart)
 			return;
-		r.valid = new Set();
+		r.valid = new Map();
 		r.nsec = [];
 		r.nsec3 = [];
 		const deeper = this.zones.filter((x) => x.parent === z);
@@ -1656,7 +1663,8 @@ class Audit {
 					continue;
 				}
 				const keys = z.keys.filter((k) => k.tag === sig.keyTag &&
-				    k.algorithm === sig.algorithm);
+				    k.algorithm === sig.algorithm)
+				    .slice(0, this.limits.sameTag);
 				if (keys.length === 0) {
 					if (!algorithmKnown(sig.algorithm))
 						unsupported++;
@@ -1668,9 +1676,12 @@ class Audit {
 				    s.rrs.map((x) => x.wire as Uint8Array));
 				let v: string = "invalid";
 				for (const k of keys) {
+					if (this.checkedEnough(z, r))
+						break;
 					v = await verifySig(this.cache, k, sig, data);
 					if (v !== "invalid")
 						break;
+					z.failedChecks++;
 				}
 				if (v === "valid") {
 					algs.add(sig.algorithm);
@@ -1699,7 +1710,7 @@ class Audit {
 					    `${what} verifies`, [r]);
 				continue;
 			}
-			r.valid.add(key(s.owner, s.type));
+			r.valid.set(key(s.owner, s.type), good.labels);
 			if (bad > 0)
 				this.find("sig-invalid", "warning", z, `an RRSIG over ` +
 				    `${what} fails to verify, though another holds`, [r]);
@@ -1730,6 +1741,12 @@ class Audit {
 				    `is not signed with algorithm ${missing.join(", ")} ` +
 				    `from the DNSKEY RRset`, [r],
 				    "RFC 4035 section 2.2; RFC 6840 section 5.11");
+			/*
+			 * One expanded from a wildcard says nothing about the
+			 * name it is given here, only about the wildcard.
+			 */
+			if (good.labels !== signedLabels(s.owner))
+				continue;
 			if (s.type === T.NSEC)
 				for (const x of s.rrs) {
 					const n = parseNSEC(s.owner, x.wire as Uint8Array);
@@ -1743,6 +1760,16 @@ class Audit {
 						r.nsec3.push(n);
 				}
 		}
+	}
+
+	/* Whether too many checks of z's signatures have failed to make more. */
+	checkedEnough(z: Zone, r: Rec): boolean {
+		if (z.failedChecks < this.limits.failedChecks)
+			return false;
+		this.find("too-many-failures", "error", z, `more than ` +
+		    `${this.limits.failedChecks} checks of signatures failed, so ` +
+		    `the rest were not made and count as failures`, [r]);
+		return true;
 	}
 
 	async validate(): Promise<void> {
@@ -1914,6 +1941,8 @@ class Audit {
 					if (sig.keyTag !== k.tag || sig.algorithm !==
 					    k.algorithm || !sameName(sig.signer, owner))
 						continue;
+					if (this.checkedEnough(z, r))
+						break;
 					const w = sigWindow(sig, now);
 					if (w === null || w < 0) {
 						why = `the RRSIG by key ${k.tag} is outside ` +
@@ -1927,8 +1956,10 @@ class Audit {
 						ok = true;
 					else if (v === "unsupported")
 						unsupported = unchecked = true;
-					else
+					else {
+						z.failedChecks++;
 						why = `the RRSIG by key ${k.tag} fails to verify`;
+					}
 				}
 				if (!ok && why === "no DNSKEY matches a DS")
 					why = `no valid RRSIG by key ${k.tag}`;
@@ -2043,16 +2074,18 @@ class Audit {
 				const ok = at.every((s) => r.valid?.has(key(s.owner,
 				    s.type)) || !isSubdomain(s.owner, z.name));
 				r.state = ok ? "secure" : "bogus";
-				for (const s of at)
-					for (const { sig } of s.sigs)
-						if (sig.labels < s.owner.length &&
-						    sameName(sig.signer, z.name)) {
-							d = await proveWildcard(r.nsec ?? [], r.nsec3 ??
-							    [], z.name, this.qname, sig.labels);
-							this.proof(z, this.qname, this.qtype,
-							    "wildcard", r, d);
-							break;
-						}
+				for (const s of at) {
+					const labels = r.valid?.get(key(s.owner, s.type));
+					if (labels === undefined ||
+					    labels === signedLabels(s.owner))
+						continue;
+					d = await proveWildcard(r.nsec ?? [], r.nsec3 ??
+					    [], z.name, this.qname, labels);
+					this.proof(z, this.qname, this.qtype,
+					    "wildcard", r, d);
+					if (!d.ok)
+						break;
+				}
 			} else {
 				const kind = m.rcode === 3 ? "nxdomain" : "nodata";
 				d = (r.nsec ?? []).length > 0 ? proveNSEC(r.nsec ?? [],
@@ -2199,13 +2232,25 @@ class Audit {
 			const p = z.parent;
 			if (p === null)
 				continue;
+			/* In a secure zone, a parent acts only on what validates. */
 			const get = (t: number) => {
+				const bad: Rec[] = [];
 				for (const r of this.recsOf(z, "child", t)) {
 					const m = r.msg as Message;
-					if (m.header.aa || r.transport === "doh")
-						return { r, rrs: m.answer.filter((x) =>
-						    x.type === t && sameName(ownerOf(x), z.name)) };
+					if (!m.header.aa && r.transport !== "doh")
+						continue;
+					const rrs = m.answer.filter((x) => x.type === t &&
+					    sameName(ownerOf(x), z.name));
+					if (rrs.length === 0 || z.state !== "secure" ||
+					    r.valid?.has(key(z.name, t)))
+						return { r, rrs };
+					bad.push(r);
 				}
+				if (bad.length > 0)
+					this.find("cds-not-validated", "warning", z, `the ` +
+					    `${typeName(t)} RRset does not validate, so what it ` +
+					    `asks for is left out here, and ${p.text} should ` +
+					    `not act on it`, bad, "RFC 7344 section 4.1");
 				return null;
 			};
 			const cds = get(T.CDS), cdnskey = get(T.CDNSKEY);

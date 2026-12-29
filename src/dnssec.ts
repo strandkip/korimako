@@ -583,10 +583,39 @@ function noType(types: TypeMap, qtype: number): boolean {
 	return !types.has(qtype) && !types.has(TYPE_CNAME);
 }
 
+/* The parent's side of a zone cut: NS without SOA. */
+function atCut(types: TypeMap): boolean {
+	return types.has(TYPE_NS) && !types.has(TYPE_SOA);
+}
+
 /* NS without DS or SOA: an unsigned delegation (RFC 5155 section 8.9). */
 function unsignedCut(types: TypeMap): boolean {
 	return types.has(TYPE_NS) && !types.has(TYPE_DS) &&
 	    !types.has(TYPE_SOA);
+}
+
+/* The labels an RRSIG counts for owner: not a leading asterisk. */
+export function signedLabels(owner: Name): number {
+	return owner.length > 0 && cmpBytes(owner[0], WILD) === 0 ?
+	    owner.length - 1 : owner.length;
+}
+
+/*
+ * Does the NSEC cover name, and may it speak for it? One at a zone cut
+ * above the name, or at a DNAME above it, may not: what is below belongs
+ * to another zone or another name (RFC 6840 section 4.1).
+ */
+function nsecDenies(n: NSEC, name: Name): boolean {
+	return nsecCovers(n, name) && !(isSubdomain(name, n.owner) &&
+	    (atCut(n.types) || n.types.has(TYPE_DNAME)));
+}
+
+/*
+ * Does an NSEC that covers name show that it exists all the same, as an
+ * empty non-terminal? It does if the next name is below it.
+ */
+function emptyNonTerminal(n: NSEC, name: Name): boolean {
+	return isSubdomain(n.next, name);
 }
 
 /*
@@ -608,7 +637,7 @@ export function proveNSEC(nsecs: NSEC[], zone: Name, qname: Name,
 		return n;
 	};
 	const cover = (role: Step["role"], name: Name) => {
-		const n = nsecs.find((x) => nsecCovers(x, name));
+		const n = nsecs.find((x) => nsecDenies(x, name));
 		steps.push({ role, name, relation: n ? "covers" : "not covered",
 		    ...(n ? { nsec: n } : {}), ok: n !== undefined });
 		return n;
@@ -629,17 +658,37 @@ export function proveNSEC(nsecs: NSEC[], zone: Name, qname: Name,
 		if (!noType(m.types, qtype))
 			return fail("the NSEC for the name lists the type asked " +
 			    "for, or CNAME");
+		if (atCut(m.types) && qtype !== TYPE_DS) {
+			steps[steps.length - 1].ok = false;
+			return fail("the NSEC for the name is from the parent's " +
+			    "side of a zone cut, so it speaks only for DS");
+		}
 		return { ok: true, how: "NSEC for the name", steps };
 	}
 	const c = cover("qname", qname);
 	if (c === undefined)
 		return fail(kind === "nodata" ? "no NSEC matches or covers " +
 		    "the name" : "no NSEC covers the name");
+	if (emptyNonTerminal(c, qname)) {
+		if (kind === "nodata")
+			return { ok: true, how: "NSEC showing that only names " +
+			    "below the name exist", steps };
+		steps[steps.length - 1].ok = false;
+		return fail("the NSEC shows a name below the name, so the name " +
+		    "exists");
+	}
 	const ce = closestEncloser(c, qname);
 	if (!isSubdomain(ce, zone))
 		return fail("the closest encloser is outside the zone");
 	const wc = [WILD, ...ce];
 	if (kind === "nodata") {
+		/* The wildcard may be an empty non-terminal too. */
+		const e = nsecs.find((x) => nsecDenies(x, wc));
+		if (e !== undefined && emptyNonTerminal(e, wc)) {
+			cover("wildcard", wc);
+			return { ok: true, how: "NSEC showing that only names " +
+			    "below the wildcard exist", steps };
+		}
 		/* Wildcard NODATA: RFC 4035 section 3.1.3.4. */
 		const w = match("wildcard", wc, "neither the type asked for " +
 		    "nor CNAME", (n) => noType(n.types, qtype));
@@ -652,9 +701,14 @@ export function proveNSEC(nsecs: NSEC[], zone: Name, qname: Name,
 		steps[steps.length - 1].ok = false;
 		return fail("a wildcard exists at the closest encloser");
 	}
-	if (cover("wildcard", wc) === undefined)
+	const w = cover("wildcard", wc);
+	if (w === undefined)
 		return fail("no NSEC covers the wildcard at the closest " +
 		    "encloser");
+	if (emptyNonTerminal(w, wc)) {
+		steps[steps.length - 1].ok = false;
+		return fail("a wildcard exists at the closest encloser");
+	}
 	return { ok: true, how: "NSEC covering the name and the wildcard",
 	    steps };
 }
@@ -776,6 +830,11 @@ export async function proveNSEC3(nsec3s: NSEC3[], zone: Name,
 		if (!noType(m.types, qtype))
 			return fail("the NSEC3 for the name lists the type asked " +
 			    "for, or CNAME");
+		if (atCut(m.types) && qtype !== TYPE_DS) {
+			steps[steps.length - 1].ok = false;
+			return fail("the NSEC3 for the name is from the parent's " +
+			    "side of a zone cut, so it speaks only for DS");
+		}
 		return good("NSEC3 matching the name");
 	}
 
@@ -861,18 +920,27 @@ export async function proveNSEC3(nsec3s: NSEC3[], zone: Name,
 /*
  * A positive answer expanded from a wildcard (RRSIG labels fewer than
  * the owner's) needs proof that the name itself does not exist: RFC
- * 4035 section 5.3.4 and RFC 5155 section 8.8.
+ * 4035 section 5.3.4 and RFC 5155 section 8.8. labels is from an RRSIG
+ * that verified, and says which wildcard it was: the one at the closest
+ * encloser, or it does not apply to the name (RFC 4592 section 3.3.1).
  */
 export async function proveWildcard(nsecs: NSEC[], nsec3s: NSEC3[],
     zone: Name, qname: Name, labels: number): Promise<Denial> {
 	if (nsecs.length > 0) {
-		const n = nsecs.find((x) => nsecCovers(x, qname));
+		const n = nsecs.find((x) => nsecDenies(x, qname));
 		const steps: Step[] = [{ role: "qname", name: qname,
 		    relation: n ? "covers" : "not covered",
 		    ...(n ? { nsec: n } : {}), ok: n !== undefined }];
-		return n ? { ok: true, how: "NSEC covering the name", steps } :
-		    { ok: false, why: "no NSEC covers the name, so it might " +
-		    "exist", steps };
+		if (n === undefined)
+			return { ok: false, why: "no NSEC covers the name, so it " +
+			    "might exist", steps };
+		if (closestEncloser(n, qname).length !== labels) {
+			steps[0].ok = false;
+			return { ok: false, why: "the wildcard is not at the " +
+			    "closest encloser, so it does not apply to the name",
+			    steps };
+		}
+		return { ok: true, how: "NSEC covering the name", steps };
 	}
 	if (nsec3s.length > 0)
 		return proveNSEC3(nsec3s, zone, qname, 0, "wildcard", labels);
