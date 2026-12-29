@@ -32,10 +32,14 @@ import { AUDITS_PER_HOUR, type Env, handleRequest } from "../src/app.ts";
 import { type AuditResult, auditText, runAudit } from "../src/audit.ts";
 import {
 	type Key, type RR, type Server, T, type ZoneSpec, Zone, dsFor, encodeResponse,
-	genKey, rd, world,
+	bitmap, genKey, rd, sign, world,
 } from "./world.ts";
 import { typeName } from "../src/constants.ts";
-import { type Record, decodeMessage } from "../src/wire.ts";
+import {
+	type NSEC, type NSEC3, TypeMap, base32hex, lowerName, nsec3Hash,
+	proveNSEC, proveNSEC3,
+} from "../src/dnssec.ts";
+import { type Record, decodeMessage, parseName } from "../src/wire.ts";
 
 interface Opts {
 	/* The servers of test. also serve example.test. */
@@ -473,6 +477,175 @@ test("NODATA with an NSEC proof is secure", async () => {
 	const r = await audit({}, { type: "TXT" });
 	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
 	assert.equal(r.summary.validation, "secure");
+});
+
+const only = (o: Opts, name: string, args = {}) => audit(o, { name,
+    ...args });
+const both = (mangle: Server["mangle"]) => ({ exampleServers: {
+    "192.0.2.21": { mangle }, "198.51.100.22": { mangle } } });
+const DEEP: Opts["extra"] = [["a.ent.example.test.", T.A, 300,
+    rd.A("198.51.100.81")]];
+
+test("NODATA for an empty non-terminal is secure", async () => {
+	const r = await only({ extra: DEEP }, "ent.example.test");
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+	assert.match(r.summary.answer, /^NODATA/);
+});
+
+test("NXDOMAIN for an empty non-terminal is bogus", async () => {
+	const r = await only({ extra: DEEP, ...both((b, n) =>
+	    n === "ent.example.test." ? rebuild(b, (o) => { o.rcode = 3; }) :
+	    b) }, "ent.example.test");
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("denial-invalid"));
+});
+
+test("a wildcard asked for by its own name needs no denial", async () => {
+	const r = await only({ extra: [["*.example.test.", T.A, 300,
+	    rd.A("198.51.100.82")]] }, "*.example.test");
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+/* What a server that synthesises from *.example.test. sends for name. */
+async function expanded(name: string, extra: Opts["extra"] = [],
+    first: (rrs: RR[]) => RR[] = (x) => x) {
+	const all: NonNullable<Opts["extra"]> = [["*.example.test.", T.A, 300,
+	    rd.A("198.51.100.82")], ...(extra ?? [])];
+	const w = await build({ extra: all });
+	const an = first(w.example.withSigs("*.example.test.", T.A, true)
+	    .map((x) => ({ ...x, name })));
+	const mangle = async () => w.example.denial(name, true);
+	const den = await mangle();
+	for (const a of ["192.0.2.21", "198.51.100.22"])
+		w.servers[a].mangle = (b, n, t) => n === name && t === T.A ?
+		    rebuild(b, (o) => { o.rcode = 0; o.answer = an;
+			o.authority = den; }) : b;
+	return runAudit(w.t, { name, families: ["ipv4"] }, w.opts);
+}
+
+test("an answer from a wildcard is secure where it applies", async () => {
+	const r = await expanded("nope.example.test.");
+	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("a wildcard does not apply below a name that exists", async () => {
+	const r = await expanded("x.www.example.test.");
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("denial-invalid"));
+});
+
+test("the label count comes from an RRSIG that verified", async () => {
+	/* An RRSIG in front, claiming a wildcard one label further down. */
+	const r = await expanded("x.www.example.test.", [], (rrs) => {
+		const s = rrs.find((x) => x.type === T.RRSIG) as RR;
+		const rdata = Uint8Array.from(s.rdata);
+		rdata[3] = 3;
+		return [{ ...s, rdata }, ...rrs];
+	});
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(codes(r).includes("denial-invalid"));
+});
+
+test("an NSEC expanded from a wildcard denies nothing", async () => {
+	const o: Opts = { extra: [["*.example.test.", T.A, 300,
+	    rd.A("198.51.100.82")]] };
+	const w = await build(o);
+	const nsec = w.example.withSigs("*.example.test.", T.NSEC, true)
+	    .map((x) => ({ ...x, name: "www.example.test." }));
+	const r = await changed((m) => { m.answer = []; m.authority = nsec; },
+	    o, { type: "TXT" });
+	assert.equal(r.summary.validation, "bogus");
+});
+
+test("a CDS that does not validate asks for nothing", async () => {
+	for (const signer of [null, "other.test."]) {
+		const del: RR = { name: "example.test.", type: T.CDS, ttl: 3600,
+		    rdata: Uint8Array.from([0, 0, 0, 0, 0]) };
+		const now = Math.floor(Date.now() / 1000);
+		const sig = signer === null ? [] : [await sign(keys.other,
+		    "example.test.", T.CDS, [del], signer, now - 9999,
+		    now + 9999999)];
+		const r = await audit(both((b, _n, t) => t === T.CDS ?
+		    rebuild(b, (o) => { o.answer = [del, ...sig]; }) : b));
+		assert.ok(!r.findings.some((x) => x.code === "cds-delete"));
+		assert.ok(r.findings.some((x) => x.code === "cds-not-validated"),
+		    JSON.stringify(r.findings, null, 1));
+	}
+});
+
+test("a zone whose signatures keep failing is not checked for ever", async () => {
+	const w = await build();
+	const s = w.example.withSigs("www.example.test.", T.A, true)
+	    .find((x) => x.type === T.RRSIG) as RR;
+	const bad = (i: number) => {
+		const rdata = Uint8Array.from(s.rdata);
+		rdata[rdata.length - 1] ^= i + 1;
+		return { ...s, rdata };
+	};
+	const r = await changed((o) => {
+		o.answer.unshift(...[...Array(200).keys()].map(bad));
+	});
+	assert.equal(r.summary.validation, "secure");
+	assert.ok(!codes(r).includes("too-many-failures"));
+	const w2 = await build();
+	for (const a of ["192.0.2.21", "198.51.100.22"])
+		w2.servers[a].mangle = (b, n) => n === "www.example.test." ?
+		    rebuild(b, (o) => { o.answer.unshift(
+		    ...[...Array(200).keys()].map(bad)); }) : b;
+	const x = await runAudit(w2.t, { name: "www.example.test",
+	    families: ["ipv4"] }, { ...w2.opts, limits: { failedChecks: 50 } });
+	assert.ok(codes(x).includes("too-many-failures"));
+	assert.equal(x.summary.validation, "bogus");
+});
+
+/* NSEC and NSEC3 records straight to the proofs. */
+const nm = (s: string) => lowerName(parseName(s));
+const nsec = (owner: string, next: string, types: number[]): NSEC =>
+    ({ owner: nm(owner), next: nm(next),
+    types: new TypeMap(Uint8Array.from(bitmap(types))) });
+
+test("an NSEC at a zone cut or a DNAME says nothing of names below", () => {
+	const z = nm("test."), q = nm("www.example.test.");
+	const apex = nsec("test.", "example.test.", [T.NS, T.SOA]);
+	for (const types of [[T.NS], [T.NS, T.DS], [39]]) {
+		const n = nsec("example.test.", "zz.test.", types);
+		assert.equal(proveNSEC([n, apex], z, q, T.A, "nxdomain").ok, false);
+		assert.equal(proveNSEC([n, apex], z, q, T.A, "nodata").ok, false);
+	}
+	/* Beside the cut, or below a name of another sort, it does. */
+	const n = nsec("example.test.", "zz.test.", [T.NS]);
+	assert.equal(proveNSEC([n, apex], z, nm("f.test."), T.A,
+	    "nxdomain").ok, true);
+	assert.equal(proveNSEC([nsec("example.test.", "zz.test.", [T.A])],
+	    z, q, T.A, "nxdomain").ok, true);
+});
+
+test("a parent's NSEC or NSEC3 for a delegation speaks only for DS", async () => {
+	const z = nm("test."), q = nm("example.test.");
+	const n = nsec("example.test.", "zz.test.", [T.NS]);
+	assert.equal(proveNSEC([n], z, q, T.A, "nodata").ok, false);
+	assert.equal(proveNSEC([n], z, q, T.DS, "nodata").ok, true);
+	const hash = await nsec3Hash(q, new Uint8Array(), 0);
+	const n3 = (types: number[]): NSEC3 => ({ owner: [new TextEncoder()
+	    .encode(base32hex(hash)), ...z], hash, algorithm: 1, flags: 0,
+	    iterations: 0, salt: new Uint8Array(), next: hash,
+	    types: new TypeMap(Uint8Array.from(bitmap(types))) });
+	const p = async (types: number[], t: number) =>
+	    (await proveNSEC3([n3(types)], z, q, t, "nodata")).ok;
+	assert.equal(await p([T.NS], T.A), false);
+	assert.equal(await p([T.NS], T.DS), true);
+	assert.equal(await p([T.NS, T.SOA], T.A), true);
+});
+
+test("a wildcard may be an empty non-terminal", () => {
+	const z = nm("test."), q = nm("q.test.");
+	const recs = [nsec("test.", "a.*.test.", [T.NS, T.SOA]),
+	    nsec("a.*.test.", "test.", [T.A])];
+	assert.equal(proveNSEC(recs, z, q, T.A, "nodata").ok, true);
+	assert.equal(proveNSEC(recs, z, q, T.A, "nxdomain").ok, false);
 });
 
 test("RSASHA1 draws the registry's MUST NOT for signing", async () => {

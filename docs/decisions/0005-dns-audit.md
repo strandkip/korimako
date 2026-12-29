@@ -81,6 +81,16 @@ or NS without SOA, proves nothing below it. A proof that rests on an
 opt-out NSEC3 covering the next closer name holds, but the answer is
 insecure, not secure, as RFC 5155 section 9.2 says.
 
+With NSEC, a name that only has names below it (an empty non-terminal)
+exists, so it is shown by the NSEC whose next name is below it: that
+proves NODATA, and disproves NXDOMAIN. An NSEC at a zone cut or a DNAME
+proves nothing below it, an NSEC or NSEC3 at a zone cut speaks for the
+name itself only about DS (RFC 6840 section 4.1), and one expanded from
+a wildcard proves nothing. An answer from a wildcard holds only if the
+wildcard is at the closest encloser, counted from an RRSIG that verified.
+
+CDS and CDNSKEY in a secure zone count only if they validate.
+
 Non-zero iterations (RFC 9276 MUST) and a salt (SHOULD NOT) are
 separate warnings. Opt-out is a notice, and NSEC never draws a
 finding.
