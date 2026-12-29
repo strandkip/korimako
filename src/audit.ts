@@ -69,7 +69,7 @@ export const LIMITS = {
 const T = {
 	A: 1, NS: 2, CNAME: 5, SOA: 6, DNAME: 39, AAAA: 28, DS: 43,
 	RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, NSEC3PARAM: 51,
-	CDS: 59, CDNSKEY: 60,
+	CDS: 59, CDNSKEY: 60, ANY: 255,
 };
 
 const RESOLVER = "resolver:1.1.1.1";
@@ -306,6 +306,7 @@ class Audit {
 	final: Zone | null = null;
 	stopped: string | null = null;
 	answer = "";
+	groups = new Map<string, Rec[]>();	/* the final answers, alike */
 	hints = ROOT_HINTS;
 	anchors = TRUST_ANCHORS;
 
@@ -394,7 +395,17 @@ class Audit {
 				r.error = `response ID ${m.header.id} for query ` +
 				    `ID ${id}`;
 			else {
-				r.msg = m;
+				/*
+				 * Every query is for class IN, so nothing here reads a
+				 * record of another class: a signature that holds over
+				 * an RRset says nothing of one beside it with the same
+				 * owner and type. They show in the evidence.
+				 */
+				const only = (rrs: Record[]) => rrs.filter((x) =>
+				    x.class === 1);
+				r.msg = { ...m, answer: only(m.answer),
+				    authority: only(m.authority),
+				    additional: only(m.additional) };
 				const obj = {
 					rcode: rcodeName(m.rcode),
 					flags: flagList(m),
@@ -1422,7 +1433,9 @@ class Audit {
 
 	/*
 	 * The final answer in one line, from the answer most servers gave:
-	 * the records, or NXDOMAIN, or NODATA.
+	 * the records, or NXDOMAIN, or NODATA. In a secure zone, records
+	 * without a signature that holds are marked, since the validation
+	 * beside this line does not cover them.
 	 */
 	answerLine(g: Map<string, Rec[]>, z: Zone): string {
 		const q = `${nameText(this.qname)} ${typeName(this.qtype)}`;
@@ -1434,19 +1447,24 @@ class Audit {
 		const n = rs.length;
 		const from = z.viaResolver ? "through 1.1.1.1" :
 		    `from ${n} server address${n === 1 ? "" : "es"}`;
+		const mark = (x: Record) => z.state === "secure" && !rs.every((r) =>
+		    r.valid?.has(key(ownerOf(x), x.type))) ? " (not validated)" :
+		    "";
 		let body: string;
-		if (m.rcode === 3)
+		if (m.rcode === 3 && rrs.length === 0)
 			body = `NXDOMAIN: ${nameText(this.qname)} does not exist`;
-		else if (m.rcode !== 0)
+		else if (m.rcode !== 0 && m.rcode !== 3)
 			body = `${rcodeName(m.rcode)} for ${q}`;
 		else if (rrs.length === 0)
 			body = `NODATA: ${nameText(this.qname)} exists but has no ` +
 			    `${typeName(this.qtype)}`;
 		else {
 			const shown = rrs.slice(0, 8).map((x) => `${x.name} ${x.ttl} ` +
-			    `${typeName(x.type)} ${x.rdata}`);
+			    `${typeName(x.type)} ${x.rdata}${mark(x)}`);
 			body = shown.join("; ") + (rrs.length > 8 ? `; and ` +
-			    `${rrs.length - 8} more` : "");
+			    `${rrs.length - 8} more` : "") + (m.rcode === 3 ?
+			    `; with NXDOMAIN` + (z.state === "secure" ?
+			    " (not validated)" : "") : "");
 		}
 		return (groups.length > 1 ? `servers disagree; the most ` +
 		    `common answer, ` : "") + `${body} (${from})`;
@@ -1489,7 +1507,7 @@ class Audit {
 					    `${rr.name} is ${typeName(rr.type)} ${rr.rdata}; ` +
 					    `audit that name to follow it`, [r]);
 		}
-		this.answer = this.answerLine(g, z);
+		this.groups = g;
 		if (g.size > 1)
 			this.find("answer-disagree", "error", z, `servers give ` +
 			    `${g.size} different answers to ${nameText(this.qname)} ` +
@@ -1946,7 +1964,20 @@ class Audit {
 			const sets = rrsets(m.answer);
 			const at = sets.filter((s) => sameName(s.owner, this.qname));
 			let d: Denial | null = null;
-			if (at.length > 0) {
+			/*
+			 * Signatures show that records are genuine, not that they
+			 * answer the question, and nothing signs the RCODE.
+			 */
+			const cname = at.some((s) => s.type === T.CNAME);
+			const answers = cname || (m.rcode === 0 && at.some((s) =>
+			    s.type === this.qtype || this.qtype === T.ANY));
+			if (sets.length > 0 && !answers) {
+				r.state = "bogus";
+				this.find("answer-mismatch", "error", z, `the records ` +
+				    `in the answer do not answer ${nameText(this.qname)} ` +
+				    `${typeName(this.qtype)}` + (m.rcode === 3 ?
+				    " with NXDOMAIN" : ""), [r]);
+			} else if (at.length > 0) {
 				const ok = at.every((s) => r.valid?.has(key(s.owner,
 				    s.type)) || !isSubdomain(s.owner, z.name));
 				r.state = ok ? "secure" : "bogus";
@@ -2487,6 +2518,8 @@ export async function runAudit(t: Transport, args: AuditArgs,
 	a.leaf();
 	await a.validate();
 	await a.leafProofs();
+	if (a.final !== null)
+		a.answer = a.answerLine(a.groups, a.final);
 	a.policy();
 	await a.cdsChecks();
 	return a.result(opts.colo);

@@ -392,6 +392,10 @@ function decode(r: Reader, type: number, klass: number): Decoded | null {
 		if (tagLen === 0)
 			throw new DnsParseError("CAA with an empty tag");
 		const tag = r.bytes(tagLen), value = r.rest();
+		/* RFC 8659 section 4.1: letters and digits alone. */
+		if (!/^[A-Za-z0-9]+$/.test(utf8(tag)))
+			throw new DnsParseError("CAA with a tag that is not letters " +
+			    "and digits");
 		return {
 			text: `${flags} ${utf8(tag)} ${quote(value)}`,
 			fields: { flags, tag: utf8(tag), value: utf8(value) },
