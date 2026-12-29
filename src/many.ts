@@ -240,7 +240,8 @@ function failed(q: Question, error: string, format: Format): Answer {
  * One too long for any list says so, or it would be left for ever. Its
  * records are written out only until they are too long.
  */
-function answered(q: Question, r: QueryResult, format: Format): Answer {
+export function answered(q: Question, r: QueryResult, format: Format):
+    Answer {
 	const room = new Room(MANY.answerChars);
 	let shown = format === "json" ? JSON.stringify(answerJSON(q, r, room)) :
 	    answerText(q, r, room);

@@ -32,7 +32,7 @@ import { auditText, compact, runAudit } from "../src/audit.ts";
 import { clientKey } from "../src/client.ts";
 import { TypeMap } from "../src/dnssec.ts";
 import { ANSWER_CHARS, MANY } from "../src/limits.ts";
-import { manyArgs, renderMany, runMany } from "../src/many.ts";
+import { answered, manyArgs, renderMany, runMany } from "../src/many.ts";
 import { digText } from "../src/present.ts";
 import { type QueryResult, type Transport, runQuery, toJSON } from
     "../src/query.ts";
@@ -155,6 +155,25 @@ test("a list keeps what it will show, not the messages", async () => {
 		const text = renderMany(r);
 		assert.ok(text.includes(`over ${MANY.answerChars} characters, ` +
 		    "too long for a list; ask for it with dns_query"));
+	}
+});
+
+test("an answer too long for a list is not written out whole", async () => {
+	const r = await runQuery(answering(full(LONG, 1, [192, 0, 2, 1],
+	    2000)), { name: "example" });
+	let read = 0;
+	for (const rr of r.message.answer) {
+		const { rdata } = rr;
+		Object.defineProperty(rr, "rdata", { get: () => {
+			read++;
+			return rdata;
+		} });
+	}
+	for (const format of ["text", "json"] as const) {
+		read = 0;
+		assert.match(answered({ name: "example.", type: "A" }, r, format)
+		    .shown, /too long for a list/);
+		assert.ok(read > 0 && read < 20, `${format}: ${read}`);
 	}
 });
 
