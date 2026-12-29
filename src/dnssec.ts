@@ -389,26 +389,52 @@ export function serialCompare(a: number, b: number): number {
 	return d < 0x80000000 ? -1 : 1;
 }
 
-/* NSEC and NSEC3 type bit maps, from canonical RDATA. */
-export function bitmapTypes(w: Uint8Array, start: number): Set<number> {
-	const types = new Set<number>();
-	let p = start;
-	while (p + 2 <= w.length) {
-		const win = w[p], len = w[p + 1];
-		p += 2;
-		for (let i = 0; i < len && p + i < w.length; i++)
-			for (let bit = 0; bit < 8; bit++)
-				if (w[p + i] & (0x80 >> bit))
-					types.add(win * 256 + i * 8 + bit);
-		p += len;
+/*
+ * The types in an NSEC or NSEC3 bit map, from canonical RDATA. They are
+ * read from its octets as they are asked for: written out, one map can
+ * hold 65,536 of them.
+ */
+export class TypeMap {
+	private readonly map: Uint8Array;
+
+	constructor(map: Uint8Array) {
+		this.map = map;
 	}
-	return types;
+
+	/* Each window: its number, and its octets. */
+	private *windows(): Generator<[number, Uint8Array]> {
+		const w = this.map;
+		for (let p = 0; p + 2 <= w.length; p += 2 + w[p + 1])
+			yield [w[p], w.subarray(p + 2, p + 2 + w[p + 1])];
+	}
+
+	has(type: number): boolean {
+		const i = (type & 0xff) >> 3, bit = 0x80 >> (type & 7);
+		for (const [win, bits] of this.windows())
+			if (win === type >> 8 && i < bits.length &&
+			    (bits[i] & bit) !== 0)
+				return true;
+		return false;
+	}
+
+	/* The first of them, at most max, in the map's order. */
+	first(max: number): number[] {
+		const types: number[] = [];
+		for (const [win, bits] of this.windows())
+			for (let i = 0; i < bits.length * 8; i++)
+				if (bits[i >> 3] & (0x80 >> (i & 7))) {
+					if (types.length === max)
+						return types;
+					types.push(win * 256 + i);
+				}
+		return types;
+	}
 }
 
 export interface NSEC {
 	owner: Name;
 	next: Name;
-	types: Set<number>;
+	types: TypeMap;
 }
 
 export function parseNSEC(owner: Name, w: Uint8Array): NSEC | null {
@@ -425,7 +451,8 @@ export function parseNSEC(owner: Name, w: Uint8Array): NSEC | null {
 		next.push(w.subarray(p + 1, p + 1 + len));
 		p += 1 + len;
 	}
-	return { owner, next: lowerName(next), types: bitmapTypes(w, p + 1) };
+	return { owner, next: lowerName(next), types: new TypeMap(
+	    w.subarray(p + 1)) };
 }
 
 export interface NSEC3 {
@@ -436,7 +463,7 @@ export interface NSEC3 {
 	iterations: number;
 	salt: Uint8Array;
 	next: Uint8Array;
-	types: Set<number>;
+	types: TypeMap;
 }
 
 function unbase32hex(s: string): Uint8Array | null {
@@ -475,7 +502,7 @@ export function parseNSEC3(owner: Name, w: Uint8Array): NSEC3 | null {
 		iterations: (w[2] << 8) | w[3],
 		salt: w.subarray(5, 5 + saltLen),
 		next: w.subarray(np, np + hashLen),
-		types: bitmapTypes(w, np + hashLen),
+		types: new TypeMap(w.subarray(np + hashLen)),
 	};
 }
 
@@ -552,12 +579,12 @@ const TYPE_NS = 2, TYPE_SOA = 6, TYPE_CNAME = 5, TYPE_DNAME = 39,
 const WILD = Uint8Array.of(0x2a);
 
 /* Neither qtype nor CNAME in the bit map: RFC 4035 3.1.3.1, 5155 8.5. */
-function noType(types: Set<number>, qtype: number): boolean {
+function noType(types: TypeMap, qtype: number): boolean {
 	return !types.has(qtype) && !types.has(TYPE_CNAME);
 }
 
 /* NS without DS or SOA: an unsigned delegation (RFC 5155 section 8.9). */
-function unsignedCut(types: Set<number>): boolean {
+function unsignedCut(types: TypeMap): boolean {
 	return types.has(TYPE_NS) && !types.has(TYPE_DS) &&
 	    !types.has(TYPE_SOA);
 }

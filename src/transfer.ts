@@ -293,8 +293,11 @@ async function receive(t: Transport, r: TransferResult, query: Uint8Array,
 		throw new Error("this transport has no tcpMessages");
 	const zone = new Zone(r);
 	const start = t.now();
-	/* Messages that no signature covers yet. */
-	let waiting: Message[] = [];
+	/*
+	 * Messages that no signature covers yet, as they came: decoded, up
+	 * to 99 of them could take more memory than there is.
+	 */
+	let waiting: Uint8Array[] = [];
 	try {
 		for await (const raw of t.tcpMessages(r.server.address,
 		    r.server.port, query, TRANSFER.messageMs)) {
@@ -308,7 +311,7 @@ async function receive(t: Transport, r: TransferResult, query: Uint8Array,
 			if (c?.state === "verified")
 				r.verified = true;
 			checkMessage(r, m, id);
-			r.ede.push(...edes(m));
+			r.ede.push(...edes(m).slice(0, TRANSFER.edes - r.ede.length));
 			if (c !== undefined && c.tsig !== null && c.tsig.error !== 0) {
 				r.tsigError = tsigErrorName(c.tsig.error);
 				if (c.tsig.error === 18 && c.tsig.other.length === 6)
@@ -326,16 +329,17 @@ async function receive(t: Transport, r: TransferResult, query: Uint8Array,
 			if (m.header.tc)
 				throw new Ended("failed", "the server sent a truncated " +
 				    "message (TC is set)");
-			waiting.push(m);
 			if (!signed) {
+				waiting.push(raw);
 				if (r.messages === 1 || zone.ends(m))
 					throw new Ended("failed", "TSIG: the " +
 					    (r.messages === 1 ? "first" : "last") +
 					    " message is not signed");
 			} else {
 				for (const x of waiting)
-					zone.add(x);
+					zone.add(decodeMessage(x));
 				waiting = [];
+				zone.add(m);
 			}
 			if (r.messages === 1 && r.records === 0)
 				throw new Ended("failed", "the server answered " +

@@ -22,7 +22,7 @@
 /* A query result laid out the way dig(1) lays it out. */
 
 import { className, opcodeName, rcodeName, typeName } from "./constants.ts";
-import { type QueryResult, ednsOption, headerFlags } from "./query.ts";
+import { type QueryResult, Room, ednsOption, headerFlags } from "./query.ts";
 import type { Record } from "./wire.ts";
 
 function pad(s: string, w: number): string {
@@ -66,6 +66,7 @@ export function digText(r: QueryResult): string {
 	const m = r.message;
 	const out: string[] = [];
 	const q = r.query;
+	const room = new Room();
 	out.push(`; <<>> korimako <<>> ${q.name} ${q.class} ${q.type} ` +
 	    `+flags=${q.flags.join(",")}` +
 	    (q.edns ? `${q.edns.do ? " +dnssec" : ""}` +
@@ -87,24 +88,23 @@ export function digText(r: QueryResult): string {
 		    (fl.length ? ` ${fl.join(" ")}` : "") +
 		    (rest ? `; MBZ: 0x${rest.toString(16).padStart(4, "0")}` :
 		    "") + `; udp: ${e.udpSize}`);
-		for (const o of e.options)
-			out.push(option(o.code, o.data));
+		out.push(...room.fit(e.options, (o) => option(o.code, o.data)));
 	}
 	out.push("", ";; QUESTION SECTION:");
-	for (const x of m.question)
-		out.push(";" + pad(x.name, 31) + pad(className(x.class), 4) +
-		    typeName(x.type));
+	out.push(...room.fit(m.question, (x) => ";" + pad(x.name, 31) +
+	    pad(className(x.class), 4) + typeName(x.type)));
 	const section = (title: string, rrs: Record[]) => {
 		if (rrs.length === 0)
 			return;
-		out.push("", `;; ${title} SECTION:`);
-		for (const rr of rrs)
-			out.push(recordLine(rr));
+		out.push("", `;; ${title} SECTION:`, ...room.fit(rrs, recordLine));
 	};
 	section("ANSWER", m.answer);
 	section("AUTHORITY", m.authority);
 	section("ADDITIONAL", m.additional);
 	out.push("");
+	const note = room.note();
+	if (note !== undefined)
+		out.push(`;; WARNING: ${note}`);
 	out.push(`;; Query time: ${r.elapsedMs} msec`);
 	const s = r.server;
 	if (s.transport === "DoH")

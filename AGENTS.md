@@ -15,6 +15,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
 
 ## Layout
 
+- `src/client.ts`: whom a request is counted against: an address, or a
+  /64 for IPv6. The same file as whēkau's.
 - `src/wire.ts`: names, query encoding and message decoding.
 - `src/rdata.ts`: RDATA presentation format and fields, per type.
 - `src/constants.ts`: IANA mnemonics.
@@ -61,6 +63,13 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   record `malformed` and falls back to the RFC 3597 form rather than
   failing the message. The decoder throws only `DnsParseError`, and
   `test/fuzz.test.ts` holds it to that.
+- A message is small, but what it decodes to need not be: every name,
+  label and type read is charged to `Shared` in `wire.ts`, which refuses
+  the message past `MAX_EXPANDED`. A new RDATA type that repeats
+  something for a few octets must charge for it too. Keep the octets, or
+  the text that will be shown, not decoded messages, where many can be
+  waiting (`many.ts`, `transfer.ts`); `dns_audit` keeps them, so it
+  counts them (`Budget.octets`). `test/hostile.test.ts` holds these.
 - DoH queries use ID 0 (RFC 8484 section 4.1). TCP and TLS queries use
   a random ID and the response is checked against it.
 - DoH to a user-given URL is held to https on port 443 with no

@@ -99,11 +99,37 @@ export interface Message {
 	additional: Record[];	/* without the OPT record */
 	edns: Edns | null;
 	size: number;
+	expanded: number;	/* what it came to, decoded: see Shared */
 	warnings: string[];
 }
 
 export const MAX_NAME = 255;
 export const MAX_LABEL = 63;
+
+/*
+ * The most a message's names and type bit maps may come to once they
+ * are written out, in octets or thereabouts. Compression lets 64 KB
+ * stand for hundreds of times as much. A message full of the smallest
+ * records for the longest names under ip6.arpa comes to three fifths.
+ */
+export const MAX_EXPANDED = 2500000;
+
+/* A message that comes to more than that. It is not decoded at all. */
+export class DnsSizeError extends DnsParseError {}
+
+/* What the readers of one message share. */
+export class Shared {
+	expanded = 0;
+	/* Labels already read, by offset, so that names can share them. */
+	readonly labels = new Map<number, Uint8Array>();
+
+	charge(n: number): void {
+		this.expanded += n;
+		if (this.expanded > MAX_EXPANDED)
+			throw new DnsSizeError("its names and types come to more " +
+			    `than ${MAX_EXPANDED} octets when expanded`);
+	}
+}
 
 /*
  * A cursor over a received message. Every read checks bounds and throws
@@ -113,11 +139,14 @@ export class Reader {
 	readonly buf: Uint8Array;
 	pos: number;
 	readonly end: number;
+	readonly shared: Shared;
 
-	constructor(buf: Uint8Array, pos = 0, end = buf.length) {
+	constructor(buf: Uint8Array, pos = 0, end = buf.length,
+	    shared = new Shared()) {
 		this.buf = buf;
 		this.pos = pos;
 		this.end = end;
+		this.shared = shared;
 	}
 
 	need(n: number): void {
@@ -192,6 +221,7 @@ export class Reader {
 					throw new DnsParseError(
 					    `compression pointer at offset ${p} ` +
 					    `does not point backwards`);
+				this.shared.charge(1);
 				jumped = true;
 				limit = target;
 				p = target;
@@ -214,7 +244,13 @@ export class Reader {
 			if (p + 1 + len > stop)
 				throw new DnsParseError(
 				    `label runs off the end at offset ${p}`);
-			labels.push(this.buf.subarray(p + 1, p + 1 + len));
+			this.shared.charge(len + 2);
+			let label = this.shared.labels.get(p);
+			if (label === undefined) {
+				label = this.buf.subarray(p + 1, p + 1 + len);
+				this.shared.labels.set(p, label);
+			}
+			labels.push(label);
 			p += 1 + len;
 		}
 	}
@@ -385,21 +421,24 @@ function readRecord(r: Reader): { rr: Record; raw: Uint8Array;
 	if (type !== 41) {
 		try {
 			const d = decodeRdata(r.buf, rdstart, rdlength, type,
-			    klass);
+			    klass, r.shared);
 			rr.rdata = d.text;
 			if (d.fields)
 				rr.fields = d.fields;
 		} catch (e) {
-			if (!(e instanceof DnsParseError))
+			if (!(e instanceof DnsParseError) ||
+			    e instanceof DnsSizeError)
 				throw e;
 			rr.malformed = e.message;
 			rr.rdata = genericRdata(raw);
 		}
 		try {
 			rr.wire = rr.malformed ? raw.slice() :
-			    canonicalRdata(r.buf, rdstart, rdlength, type);
+			    canonicalRdata(r.buf, rdstart, rdlength, type,
+			    r.shared);
 		} catch (e) {
-			if (!(e instanceof DnsParseError))
+			if (!(e instanceof DnsParseError) ||
+			    e instanceof DnsSizeError)
 				throw e;
 			rr.wire = raw.slice();
 		}
@@ -503,6 +542,6 @@ export function decodeMessage(buf: Uint8Array): Message {
 	const rcode = edns ? (edns.extRcode << 4) | header.rcode : header.rcode;
 	return {
 		header, rcode, question, answer, authority, additional, edns,
-		size: buf.length, warnings,
+		size: buf.length, expanded: r.shared.expanded, warnings,
 	};
 }

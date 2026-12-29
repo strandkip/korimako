@@ -27,7 +27,7 @@
 
 import { SVC_PARAMS, typeName } from "./constants.ts";
 import {
-	DnsParseError, Reader, genericRdata, hex, nameText,
+	DnsParseError, Reader, type Shared, genericRdata, hex, nameText,
 } from "./wire.ts";
 
 export interface Decoded {
@@ -136,8 +136,11 @@ function typeBitmap(r: Reader): number[] {
 		const bm = r.bytes(len);
 		for (let i = 0; i < len; i++)
 			for (let bit = 0; bit < 8; bit++)
-				if (bm[i] & (0x80 >> bit))
+				if (bm[i] & (0x80 >> bit)) {
+					/* About what its mnemonic takes. */
+					r.shared.charge(8);
 					types.push(win * 256 + i * 8 + bit);
+				}
 	}
 	return types;
 }
@@ -275,8 +278,8 @@ function svcParams(r: Reader): { text: string[]; params: Fields[] } {
 }
 
 export function decodeRdata(buf: Uint8Array, off: number, len: number,
-    type: number, klass: number): Decoded {
-	const r = new Reader(buf, off, off + len);
+    type: number, klass: number, shared?: Shared): Decoded {
+	const r = new Reader(buf, off, off + len, shared);
 	const d = decode(r, type, klass);
 	if (d === null)
 		return { text: genericRdata(buf.subarray(off, off + len)) };
@@ -587,11 +590,11 @@ const LOWERCASE = new Set([2, 3, 4, 5, 6, 7, 8, 9, 12, 14, 15, 17, 18,
  * they arrived. Throws DnsParseError on malformed RDATA.
  */
 export function canonicalRdata(buf: Uint8Array, off: number, len: number,
-    type: number): Uint8Array {
+    type: number, shared?: Shared): Uint8Array {
 	const layout = LAYOUTS[type];
 	if (layout === undefined)
 		return buf.slice(off, off + len);
-	const r = new Reader(buf, off, off + len);
+	const r = new Reader(buf, off, off + len, shared);
 	const lower = LOWERCASE.has(type);
 	const parts: Uint8Array[] = [];
 	for (const f of layout) {

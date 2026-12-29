@@ -131,7 +131,9 @@ response.
 
 Name servers on Cloudflare's addresses cannot be reached from a
 Worker; those zones are asked through 1.1.1.1 and marked as not
-authoritative. Audits are limited to six a minute per client, one per
+authoritative. An audit takes up to 40 name servers and 80 addresses
+for a zone, with a notice if there are more, and stops asking when the
+responses come to about 12 MB written out. Audits are limited to six a minute per client, one per
 request (or one `dns_query_many` or `dns_transfer`), and 500 an hour for the whole service. See
 [decision 0005](docs/decisions/0005-dns-audit.md).
 
@@ -189,7 +191,8 @@ Add `https://korimako.mcp.strandkip.nl/mcp` as a custom
 connector in your MCP client. In claude.ai that is under Settings,
 Connectors, Add custom connector. There is no authentication.
 
-Each client address may make 120 requests a minute. A JSON-RPC batch
+Each client address may make 120 requests a minute. For IPv6 that is
+each /64, here and wherever these limits are per client. A JSON-RPC batch
 may hold 20 messages, and each counts as a request. Connectors in
 claude.ai reach korimako from Anthropic's addresses, so everyone using
 it from there shares one allowance.
@@ -208,7 +211,8 @@ or send e-mail to jabley@strandkip.nl. The front page says the same.
 
 korimako keeps no queries, no answers and no TSIG secrets. It does not
 log them, and Workers Logs are turned off in `wrangler.jsonc`. To hold
-`dns_query_many` to its limit, it holds the client's address and a count
+`dns_query_many` to its limit, it holds the client's address, or its /64
+for IPv6, and a count
 in memory until the minute ends, and never writes them to storage. What
 it does write there is three totals for the current hour, of audits, of
 questions and of transfers. Cloudflare keeps its usual request metrics
