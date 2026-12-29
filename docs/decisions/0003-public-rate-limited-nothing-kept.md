@@ -37,6 +37,22 @@ counts as one. The rest are charged through the binding's `delta`, which
 the tests imitate from Cloudflare's documentation: a call is allowed
 while the count is below the limit, even if `delta` takes it past.
 
+## IPv6 clients
+
+Added 29 December 2026: a client is an IPv4 address or an IPv6 /64, for
+every limit, since one host can use any address in its /64
+(`src/client.ts`, the same as whēkau's).
+
+## The size of an answer
+
+Added 29 December 2026: compression lets a DNS message of 64 KB stand
+for tens of megabytes of text. A message whose names and type bit maps
+come to more than 2.5 million octets when expanded is refused as one
+that cannot be parsed. The fullest message of real data comes to 1.5
+million: CNAMEs from one `ip6.arpa` name to another. `dns_query` gives at
+most 250,000 characters of questions, options and records, and says how
+many it left out; `format: wire` still gives the whole message.
+
 ## Open
 
 - claude.ai connectors all come from Anthropic's addresses, so they

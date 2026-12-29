@@ -34,6 +34,12 @@ export const REQUESTS_PER_MINUTE = 120;
  */
 export const BATCH_MAX = 20;
 
+/*
+ * Characters of questions, options and records in a dns_query answer.
+ * Format wire gives the whole of a message, however long.
+ */
+export const ANSWER_CHARS = 250000;
+
 /* dns_audit calls per client address, per minute (AUDIT_LIMITER). */
 export const AUDITS_PER_MINUTE = 6;
 
@@ -70,6 +76,8 @@ export const TRANSFER = {
 	timeMs: 25000,
 	/* The longest wait for a connection, and for each whole message. */
 	messageMs: 10000,
+	/* Extended DNS Errors kept, from all the messages together. */
+	edes: 20,
 	/* Characters of records in a reply, unless max_chars says more. */
 	chars: 50000,
 	charsMax: 5000000,

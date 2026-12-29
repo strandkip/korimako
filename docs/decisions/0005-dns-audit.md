@@ -40,6 +40,16 @@ one after it:
 4. The whole service gets 500 audits an hour, counted by one Durable
    Object.
 
+Added 29 December 2026: limits on what an audit keeps in memory, since
+the servers of a zone choose what they send, and a Worker has 128 MB
+for all the requests in it. An audit takes 40 server names and 80
+addresses for a zone, three times what the root has. Past that it says
+so in a notice, `too-many-servers`, and does not check the zone's glue,
+which would find faults in what was only left out.
+It stops asking when the responses come to 12 million octets, expanded
+and written out, reported like the query budget. A finding is cut at
+4,000 characters, and the evidence at two million.
+
 ## Other choices
 
 - Full names are asked at every cut, not minimised.

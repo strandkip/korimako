@@ -30,8 +30,8 @@ import type { Grant } from "./allowance.ts";
 import { rcodeName, typeName, typeNumber } from "./constants.ts";
 import { MANY } from "./limits.ts";
 import { recordLine } from "./present.ts";
-import { DEFAULT_RESOLVER, type QueryResult, RESOLVERS, type Transport,
-    ednsOption, headerFlags, runQuery, toJSON } from "./query.ts";
+import { DEFAULT_RESOLVER, type QueryResult, RESOLVERS, Room,
+    type Transport, ednsOption, headerFlags, runQuery, toJSON } from "./query.ts";
 import { DnsInputError, DnsParseError, type Message, nameText, parseName }
     from "./wire.ts";
 
@@ -49,10 +49,14 @@ export interface ManyArgs {
 	cd: boolean;
 }
 
+/* An answer, written out as it arrived: the messages are not kept. */
 interface Answer extends Question {
-	result?: QueryResult;
-	error?: string;
+	/* The RCODE, or "failed". */
+	outcome: string;
+	shown: string;
 }
+
+type Format = "text" | "json";
 
 /* The arguments of a call that would ask some of what is left. */
 interface Next {
@@ -61,6 +65,7 @@ interface Next {
 }
 
 export interface ManyResult {
+	format: Format;
 	resolver: string;
 	total: number;
 	asked: number;
@@ -137,8 +142,8 @@ export function manyArgs(args: { [k: string]: unknown }): ManyArgs {
 	return { questions, bad, resolver: resolver.toLowerCase(), dnssec, cd };
 }
 
-export async function runMany(t: Transport, a: ManyArgs, grant?: Grant):
-    Promise<ManyResult> {
+export async function runMany(t: Transport, a: ManyArgs, format: Format,
+    grant?: Grant): Promise<ManyResult> {
 	const total = a.questions.length;
 	const allowed = grant === undefined ? total : grant.granted;
 	const answers: Answer[] = [];
@@ -149,23 +154,23 @@ export async function runMany(t: Transport, a: ManyArgs, grant?: Grant):
 			const i = next++;
 			const q = a.questions[i];
 			try {
-				answers[i] = { ...q, result: await runQuery(t, { ...q,
+				answers[i] = answered(q, await runQuery(t, { ...q,
 				    resolver: a.resolver, dnssec: a.dnssec,
-				    cd: a.cd }) };
+				    cd: a.cd }), format);
 			} catch (e) {
 				if (e instanceof DnsParseError)
-					answers[i] = { ...q, error: "could not parse " +
-					    `the response: ${e.message}` };
+					answers[i] = failed(q, "could not parse the " +
+					    `response: ${e.message}`, format);
 				else if (e instanceof DnsInputError ||
 				    (e instanceof Error && e.name === "NetError"))
-					answers[i] = { ...q, error: e.message };
+					answers[i] = failed(q, e.message, format);
 				else
 					throw e;
 			}
 		}
 	};
 	await Promise.all(Array.from({ length: MANY.atOnce }, worker));
-	const r: ManyResult = { resolver: a.resolver, total, asked: next,
+	const r: ManyResult = { format, resolver: a.resolver, total, asked: next,
 	    elapsedMs: t.now() - start, answers, bad: a.bad,
 	    left: a.questions.slice(next), retryMs: 0, grant };
 	if (next < allowed)
@@ -218,30 +223,48 @@ export function edes(m: Message): string[] {
 	return out;
 }
 
-function answerText(a: Answer): string {
-	const q = `; ${a.name} ${a.type}: `;
-	if (a.result === undefined)
-		return `${q}failed: ${oneLine(a.error ?? "")}`;
-	const m = a.result.message;
+function errorText(q: Question, error: string, format: Format,
+    lead = ""): string {
+	return format === "json" ? JSON.stringify({ name: q.name,
+	    type: q.type, error }) :
+	    `; ${q.name} ${q.type}: ${lead}${oneLine(error)}`;
+}
+
+function failed(q: Question, error: string, format: Format): Answer {
+	return { ...q, outcome: "failed",
+	    shown: errorText(q, error, format, "failed: ") };
+}
+
+/* One too long for any list says so, or it would be left for ever. */
+function answered(q: Question, r: QueryResult, format: Format): Answer {
+	let shown = format === "json" ? JSON.stringify(answerJSON(q, r)) :
+	    answerText(q, r);
+	if (shown.length > MANY.answerChars)
+		shown = errorText(q, `the answer is over ${MANY.answerChars} ` +
+		    "characters, too long for a list; ask for it with dns_query",
+		    format);
+	return { ...q, outcome: rcodeName(r.message.rcode), shown };
+}
+
+function answerText(q: Question, r: QueryResult): string {
+	const m = r.message;
 	const head = [rcodeName(m.rcode) + (m.header.ad ? " ad" : ""),
 	    ...(m.answer.length === 0 ? ["no answer records"] : []),
 	    ...edes(m),
-	    ...a.result.warnings.map((w) => `WARNING: ${oneLine(w)}`)];
-	return [q + head.join("; "), ...m.answer.map(recordLine)].join("\n");
+	    ...r.warnings.map((w) => `WARNING: ${oneLine(w)}`)];
+	return [`; ${q.name} ${q.type}: ${head.join("; ")}`,
+	    ...new Room().fit(m.answer, recordLine)].join("\n");
 }
 
-function answerJSON(a: Answer): unknown {
-	if (a.result === undefined)
-		return { name: a.name, type: a.type, error: a.error };
-	const full = toJSON(a.result) as { answer: unknown[] };
-	const m = a.result.message;
+function answerJSON(q: Question, r: QueryResult): unknown {
+	const full = toJSON(r) as { answer: unknown[] };
+	const m = r.message;
 	const ede = edes(m);
 	return {
-		name: a.name, type: a.type, rcode: rcodeName(m.rcode),
+		name: q.name, type: q.type, rcode: rcodeName(m.rcode),
 		flags: headerFlags(m), answer: full.answer,
 		...(ede.length ? { ede } : {}),
-		...(a.result.warnings.length ?
-		    { warnings: a.result.warnings } : {}),
+		...(r.warnings.length ? { warnings: r.warnings } : {}),
 	};
 }
 
@@ -252,11 +275,8 @@ function seconds(ms: number): number {
 /* "131 NOERROR, 6 NXDOMAIN, 3 failed" */
 function outcomes(r: ManyResult): Map<string, number> {
 	const n = new Map<string, number>();
-	for (const a of r.answers) {
-		const k = a.result === undefined ? "failed" :
-		    rcodeName(a.result.message.rcode);
-		n.set(k, (n.get(k) ?? 0) + 1);
-	}
+	for (const { outcome } of r.answers)
+		n.set(outcome, (n.get(outcome) ?? 0) + 1);
 	return n;
 }
 
@@ -278,22 +298,15 @@ function reason(r: ManyResult): string {
 /*
  * The result as text or JSON. Answers stop at MANY.chars characters;
  * those that did not fit are left to ask again, since the resolver will
- * have them cached. One too long for any list is named instead, or it
- * would be left for ever.
+ * have them cached.
  */
-export function renderMany(r: ManyResult, format: "text" | "json"): string {
-	const json = format === "json";
+export function renderMany(r: ManyResult): string {
+	const json = r.format === "json";
 	const shown: string[] = [];
 	const unshown: Question[] = [];
 	let size = 0;
 	for (const a of r.answers) {
-		let s = json ? JSON.stringify(answerJSON(a)) : answerText(a);
-		if (s.length > MANY.answerChars) {
-			const error = `the answer is ${s.length} characters, too ` +
-			    "long for a list; ask for it with dns_query";
-			s = json ? JSON.stringify({ name: a.name, type: a.type,
-			    error }) : `; ${a.name} ${a.type}: ${error}`;
-		}
+		const s = a.shown;
 		if (unshown.length > 0 || size + s.length + 1 > MANY.chars) {
 			unshown.push({ name: a.name, type: a.type });
 			continue;

@@ -29,6 +29,7 @@ import {
 	EDE_CODES, EDNS_OPTIONS, className, classNumber, opcodeName,
 	rcodeName, typeName, typeNumber,
 } from "./constants.ts";
+import { ANSWER_CHARS } from "./limits.ts";
 import { base64, ipv4, ipv6 } from "./rdata.ts";
 import {
 	DnsInputError, type Message, decodeMessage, encodeQuery, hex,
@@ -441,16 +442,53 @@ function headerFlags(m: Message): string[] {
 	return f;
 }
 
+/*
+ * Takes items, written out, until they come to ANSWER_CHARS characters,
+ * and counts the rest. Names repeated in a message make its text far
+ * longer than it is.
+ */
+export class Room {
+	leftOut = 0;
+	private chars = ANSWER_CHARS;
+
+	fit<T, U>(items: T[], write: (x: T) => U): U[] {
+		const out: U[] = [];
+		for (const x of items) {
+			if (this.chars <= 0) {
+				this.leftOut++;
+				continue;
+			}
+			const y = write(x);
+			this.chars -= typeof y === "string" ? y.length :
+			    JSON.stringify(y).length;
+			if (this.chars < 0)
+				this.leftOut++;
+			else
+				out.push(y);
+		}
+		return out;
+	}
+
+	/* What to say of those left out, if there are any. */
+	note(): string | undefined {
+		return this.leftOut === 0 ? undefined : `${this.leftOut} ` +
+		    "questions, options or records left out: written out, they " +
+		    `pass ${ANSWER_CHARS} characters; ask with format wire for ` +
+		    "the whole message";
+	}
+}
+
 /* The result as plain JSON, with mnemonics instead of numbers. */
 export function toJSON(r: QueryResult): unknown {
 	const m = r.message;
+	const room = new Room();
 	const rr = (x: Message["answer"][number]) => ({
 		name: x.name, ttl: x.ttl, class: className(x.class),
 		type: typeName(x.type), rdata: x.rdata,
 		...(x.fields ? { fields: x.fields } : {}),
 		...(x.malformed ? { malformed: x.malformed } : {}),
 	});
-	return {
+	const out = {
 		query: r.query,
 		server: r.server,
 		when: r.when,
@@ -468,15 +506,19 @@ export function toJSON(r: QueryResult): unknown {
 			udp: m.edns.udpSize,
 			do: m.edns.do,
 			flags: m.edns.flags,
-			options: m.edns.options.map((o) => ednsOption(o.code, o.data)),
+			options: room.fit(m.edns.options, (o) =>
+			    ednsOption(o.code, o.data)),
 		},
-		question: m.question.map((q) => ({ name: q.name,
+		question: room.fit(m.question, (q) => ({ name: q.name,
 		    class: className(q.class), type: typeName(q.type) })),
-		answer: m.answer.map(rr),
-		authority: m.authority.map(rr),
-		additional: m.additional.map(rr),
-		...(r.warnings.length ? { warnings: r.warnings } : {}),
+		answer: room.fit(m.answer, rr),
+		authority: room.fit(m.authority, rr),
+		additional: room.fit(m.additional, rr),
 	};
+	const note = room.note();
+	const warnings = note === undefined ? r.warnings :
+	    [...r.warnings, note];
+	return { ...out, ...(warnings.length ? { warnings } : {}) };
 }
 
 /*

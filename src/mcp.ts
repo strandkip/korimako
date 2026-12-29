@@ -434,14 +434,14 @@ async function callMany(t: Transport, args: { [k: string]: unknown },
 		    await ctx.admitMany(want) : undefined;
 		if (typeof grant === "string")
 			return toolError(grant);
-		const r = await runMany(t, a, grant);
+		const r = await runMany(t, a, format, grant);
 		const unused = grant === undefined ? 0 : grant.granted - r.asked;
 		if (unused > 0 && grant !== undefined && ctx.giveBack) {
 			await ctx.giveBack(grant.at, unused);
 			grant.minuteLeft += unused;
 			grant.hourLeft += unused;
 		}
-		return { content: [{ type: "text", text: renderMany(r, format) }],
+		return { content: [{ type: "text", text: renderMany(r) }],
 		    isError: r.asked === 0 };
 	} catch (e) {
 		if (e instanceof DnsInputError)

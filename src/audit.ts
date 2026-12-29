@@ -38,6 +38,7 @@ import { className, rcodeName, typeName, typeNumber } from "./constants.ts";
 import {
 	type DNSKEY, type DS, type Denial, type DenialKind, KeyCache,
 	type NSEC, type NSEC3, type Name, type RRSIG, type Step,
+	type TypeMap,
 	algorithmKnown, base32hex, digestSupported,
 	dsMatches, isSubdomain, lowerName, ownerOf, parseDNSKEY, parseDS,
 	parseNSEC, parseNSEC3, parseRRSIG, proveNSEC, proveNSEC3,
@@ -63,6 +64,16 @@ export const LIMITS = {
 	cuts: 10,
 	perAddress: 8,
 	rootSample: 4,
+	/* Of one zone. The root has 13 and 26, and no zone needs more than
+	 * twice that; the rest of a longer list are not asked. */
+	servers: 40,
+	addresses: 80,
+	/* What the responses may come to, expanded and written out, before
+	 * the audit stops asking. */
+	octets: 12000000,
+	/* Characters of a finding, and of the responses shown as evidence. */
+	findingChars: 4000,
+	evidenceChars: 2000000,
 	expiringSeconds: 4 * 86400,
 };
 
@@ -154,6 +165,7 @@ interface Zone {
 	text: string;
 	parent: Zone | null;
 	servers: Server[];
+	partial: boolean;	/* it has more servers than were taken */
 	mode: "sampled" | "full";
 	viaResolver: boolean;
 	hidden: boolean;	/* parent and child answered by the same servers */
@@ -166,14 +178,18 @@ interface Zone {
 
 class Budget {
 	used = 0;
+	octets = 0;
 	skipped = new Map<string, number>();
 	perAddr = new Map<string, number>();
 	readonly max: number;
+	readonly maxOctets: number;
 	readonly deadline: number;
 	readonly now: () => number;
 
-	constructor(max: number, deadline: number, now: () => number) {
+	constructor(max: number, maxOctets: number, deadline: number,
+	    now: () => number) {
 		this.max = max;
+		this.maxOctets = maxOctets;
 		this.deadline = deadline;
 		this.now = now;
 	}
@@ -183,12 +199,18 @@ class Budget {
 			return "time limit";
 		if (this.used >= this.max)
 			return "query budget";
+		if (this.full())
+			return "size of the responses";
 		const n = this.perAddr.get(address) ?? 0;
 		if (n >= perAddress)
 			return "per-address limit";
 		this.used++;
 		this.perAddr.set(address, n + 1);
 		return null;
+	}
+
+	full(): boolean {
+		return this.octets >= this.maxOctets;
 	}
 
 	skip(why: string): void {
@@ -205,6 +227,11 @@ const REFUSED_MS = 100;
 
 function refusedHere(error: string): boolean {
 	return /stream was cancelled|network connection lost/i.test(error);
+}
+
+function shorten(s: string, max: number): string {
+	return s.length <= max ? s :
+	    `${s.slice(0, max)} ... (${s.length} characters)`;
 }
 
 function key(owner: Name, type: number): string {
@@ -320,14 +347,15 @@ class Audit {
 		this.families = families;
 		this.limits = limits;
 		this.started = t.now();
-		this.budget = new Budget(maxQueries, this.started + timeMs,
-		    () => t.now());
+		this.budget = new Budget(maxQueries, limits.octets,
+		    this.started + timeMs, () => t.now());
 	}
 
 	/* Findings with the same code, zone and message are merged. */
 	find(code: string, severity: Severity, zone: Zone | string,
 	    message: string, recs: Rec[] = [], reference?: string): void {
 		const z = typeof zone === "string" ? zone : zone.text;
+		message = shorten(message, this.limits.findingChars);
 		const k = `${code}|${z}|${message}`;
 		let f = this.findings.get(k);
 		if (f === undefined) {
@@ -349,7 +377,7 @@ class Audit {
 	zone(name: Name, parent: Zone | null): Zone {
 		const z: Zone = {
 			name: lowerName(name), text: nameText(name), parent,
-			servers: [], mode: "sampled", viaResolver: false,
+			servers: [], partial: false, mode: "sampled", viaResolver: false,
 			hidden: false, keys: [], algorithms: new Set(),
 			dsSeen: [], done: new Set(),
 		};
@@ -357,20 +385,38 @@ class Audit {
 		return z;
 	}
 
-	addAddress(s: Server, address: string, source: Source): void {
+	tooMany(z: Zone, what: string): void {
+		z.partial = true;
+		this.find("too-many-servers", "notice", z, `${z.text} has more ` +
+		    `than ${what} for its servers; the rest were left out, and ` +
+		    "its glue was not checked");
+	}
+
+	/* z is null for a server that is not one of a zone's. */
+	addAddress(z: Zone | null, s: Server, address: string, source: Source): void {
 		const a = address.toLowerCase();
 		if (s.addresses.some((x) => x.address === a))
 			return;
+		if (z !== null && z.servers.reduce((n, x) =>
+		    n + x.addresses.length, 0) >= this.limits.addresses) {
+			this.tooMany(z, `${this.limits.addresses} addresses`);
+			return;
+		}
 		const family = isIPv6(a) ? 6 : 4;
 		s.addresses.push({ address: a, family, source,
 		    reach: isCloudflare(a) ? "unreachable-from-vantage" :
 		    "not-asked" });
 	}
 
-	server(z: Zone, name: string): Server {
+	/* The server of that name, or null if z has too many already. */
+	server(z: Zone, name: string): Server | null {
 		const n = name.toLowerCase();
 		let s = z.servers.find((x) => x.name === n);
 		if (s === undefined) {
+			if (z.servers.length >= this.limits.servers) {
+				this.tooMany(z, `${this.limits.servers} names`);
+				return null;
+			}
 			s = { name: n, addresses: [], inParent: false,
 			    inChild: false };
 			z.servers.push(s);
@@ -387,8 +433,14 @@ class Audit {
 			r.error = err;
 			return;
 		}
+		if (this.budget.full()) {
+			r.skipped = "size of the responses";
+			this.budget.skip(r.skipped);
+			return;
+		}
 		try {
 			const m = decodeMessage(raw as Uint8Array);
+			this.budget.octets += m.size + m.expanded;
 			if (!m.header.qr)
 				r.error = "the response does not have QR set";
 			else if (m.header.id !== id)
@@ -417,6 +469,7 @@ class Audit {
 				const s = JSON.stringify(obj);
 				let rid = this.responses.get(s);
 				if (rid === undefined) {
+					this.budget.octets += s.length;
 					rid = `r${this.responses.size + 1}`;
 					this.responses.set(s, rid);
 					this.responseList.push([rid, obj]);
@@ -767,9 +820,11 @@ class Audit {
 		const root = this.zone([], null);
 		for (const h of this.hints) {
 			const s = this.server(root, h.name);
+			if (s === null)
+				break;
 			s.inParent = true;
 			for (const a of h.addresses)
-				this.addAddress(s, a, "hints");
+				this.addAddress(root, s, a, "hints");
 		}
 		let z = root;
 		for (let depth = 0; ; depth++) {
@@ -855,7 +910,8 @@ class Audit {
 				if (rr.type === T.NS && sameName(ownerOf(rr), c.name)) {
 					const s = this.server(c, String(rr.fields?.target ??
 					    rr.rdata));
-					s.inParent = true;
+					if (s !== null)
+						s.inParent = true;
 				}
 			for (const rr of m.additional)
 				if ((rr.type === T.A || rr.type === T.AAAA) &&
@@ -863,7 +919,7 @@ class Audit {
 					const s = c.servers.find((x) =>
 					    x.name === rr.name.toLowerCase());
 					if (s !== undefined)
-						this.addAddress(s, rr.fields.address, "glue");
+						this.addAddress(c, s, rr.fields.address, "glue");
 				}
 		}
 		await this.resolveMissing(c);
@@ -896,16 +952,19 @@ class Audit {
 			await this.run(tasks);
 		}
 		for (const rr of ns.msg?.answer ?? [])
-			if (rr.type === T.NS && sameName(ownerOf(rr), c.name))
-				this.server(c, String(rr.fields?.target ??
-				    rr.rdata)).inChild = true;
+			if (rr.type === T.NS && sameName(ownerOf(rr), c.name)) {
+				const s = this.server(c, String(rr.fields?.target ??
+				    rr.rdata));
+				if (s !== null)
+					s.inChild = true;
+			}
 		for (const rr of ns.msg?.additional ?? [])
 			if ((rr.type === T.A || rr.type === T.AAAA) &&
 			    typeof rr.fields?.address === "string") {
 				const s = c.servers.find((x) =>
 				    x.name === rr.name.toLowerCase());
 				if (s !== undefined)
-					this.addAddress(s, rr.fields.address, "child");
+					this.addAddress(c, s, rr.fields.address, "child");
 			}
 		this.find("hidden-cut", "notice", c, `the cut at ${c.text} was ` +
 		    `not seen as a referral: ${r0.transport === "doh" ?
@@ -936,10 +995,10 @@ class Audit {
 							    "RFC 2181 section 10.3");
 						if ((rr.type === T.A || rr.type === T.AAAA) &&
 						    typeof rr.fields?.address === "string")
-							this.addAddress(s, rr.fields.address,
+							this.addAddress(z, s, rr.fields.address,
 							    "resolver");
 					}
-				if (s.addresses.length === 0)
+				if (s.addresses.length === 0 && !z.partial)
 					this.find("ns-no-address", "error", z,
 					    `${s.name} has no A or AAAA records; audit ` +
 					    `its own zone to see why`, rs);
@@ -985,6 +1044,8 @@ class Audit {
 					const name = String(rr.fields?.target ?? rr.rdata)
 					    .toLowerCase();
 					const s = this.server(z, name);
+					if (s === null)
+						continue;
 					if (!s.inChild && !s.inParent)
 						added.push(s);
 					s.inChild = true;
@@ -995,7 +1056,7 @@ class Audit {
 					const s = added.find((x) =>
 					    x.name === rr.name.toLowerCase());
 					if (s !== undefined)
-						this.addAddress(s, rr.fields.address, "child");
+						this.addAddress(z, s, rr.fields.address, "child");
 				}
 		}
 		if (added.length === 0 || z.viaResolver)
@@ -1078,7 +1139,7 @@ class Audit {
 					continue;
 				const s: Server = { name: t, addresses: [],
 				    inParent: false, inChild: false };
-				this.addAddress(s, x.fields.address, "glue");
+				this.addAddress(null, s, x.fields.address, "glue");
 				const a = s.addresses[0];
 				if (this.families.has(a.family) &&
 				    a.reach !== "unreachable-from-vantage") {
@@ -1263,7 +1324,7 @@ class Audit {
 
 		/* In-bailiwick NS names need glue. */
 		for (const s of z.servers)
-			if (s.inParent && isSubdomain(lowerName(parseName(s.name)),
+			if (s.inParent && !z.partial && isSubdomain(lowerName(parseName(s.name)),
 			    z.name) && !s.addresses.some((a) => a.source === "glue"))
 				this.find("glue-missing", "error", z, `${s.name} is ` +
 				    `inside ${z.text} but the referral has no glue for it`,
@@ -1311,7 +1372,8 @@ class Audit {
 				    ""), [...refs, ...childNS], "RFC 1034 section 4.2.2");
 			}
 		}
-		this.glueVsChild(z);
+		if (!z.partial)
+			this.glueVsChild(z);
 	}
 
 	glueVsChild(z: Zone): void {
@@ -2313,8 +2375,23 @@ class Audit {
 				...(r.error ? { error: r.error } : {}),
 				...(r.skipped ? { skipped: r.skipped } : {}),
 			})),
-			responses: Object.fromEntries(this.responseList),
+			...this.evidence(),
 		};
+	}
+
+	/* The responses, as many as fit. */
+	evidence(): Pick<AuditResult, "responses" | "responses_left_out"> {
+		let size = 0, n = 0;
+		for (const [, r] of this.responseList) {
+			size += JSON.stringify(r).length;
+			if (size > this.limits.evidenceChars)
+				break;
+			n++;
+		}
+		const left = this.responseList.length - n;
+		return { responses: Object.fromEntries(
+		    this.responseList.slice(0, n)),
+		    ...(left > 0 ? { responses_left_out: left } : {}) };
 	}
 
 	/*
@@ -2375,8 +2452,11 @@ export interface Proof {
 	responses: string[];
 }
 
-function typeList(types: Set<number>): string {
-	return [...types].sort((a, b) => a - b).map(typeName).join(" ");
+/* " A NS SOA", with the space, or nothing. No real name has so many. */
+function typeList(types: TypeMap): string {
+	const max = 200, list = types.first(max + 1);
+	return list.slice(0, max).map((t) => ` ${typeName(t)}`).join("") +
+	    (list.length > max ? " and more" : "");
 }
 
 /* The record a step rests on, in presentation format. */
@@ -2388,12 +2468,11 @@ function stepJSON(x: Step): Proof["steps"][number] {
 		    .replace(/^\.$/, "")} NSEC3 ${n.algorithm} ${n.flags} ` +
 		    `${n.iterations} ${n.salt.length ? hex(n.salt)
 		    .toUpperCase() : "-"} ${base32hex(n.next)}` +
-		    (n.types.size ? ` ${typeList(n.types)}` : "") +
+		    typeList(n.types) +
 		    (x.relation === "covers" && (n.flags & 1) ? " (opt-out)" : "");
 	} else if (x.nsec)
 		record = `${nameText(x.nsec.owner)} NSEC ` +
-		    `${nameText(x.nsec.next)}` + (x.nsec.types.size ?
-		    ` ${typeList(x.nsec.types)}` : "");
+		    `${nameText(x.nsec.next)}` + typeList(x.nsec.types);
 	return {
 		role: x.role, name: nameText(x.name),
 		...(x.hash ? { hash: base32hex(x.hash) } : {}),
@@ -2433,6 +2512,8 @@ export interface AuditResult {
 	zones: unknown[];
 	queries: { [k: string]: unknown }[];
 	responses: { [k: string]: unknown };
+	/* How many more there were than would fit. */
+	responses_left_out?: number;
 	/* Set when the evidence was cut down to what is cited. */
 	omitted?: { queries: number; responses: number };
 }
@@ -2446,9 +2527,10 @@ export function compact(r: AuditResult): AuditResult {
 	const cited = new Set<string>([...r.findings.flatMap((f) => f.evidence),
 	    ...r.proofs.flatMap((p) => p.responses)]);
 	const queries = r.queries.filter((q) => cited.has(String(q.id)));
-	return { ...r, queries, responses: {}, omitted: {
+	const { responses_left_out: left = 0, ...rest } = r;
+	return { ...rest, queries, responses: {}, omitted: {
 	    queries: r.queries.length - queries.length,
-	    responses: Object.keys(r.responses).length } };
+	    responses: Object.keys(r.responses).length + left } };
 }
 
 function int(v: unknown, name: string, dflt: number, max: number): number {
@@ -2519,7 +2601,8 @@ export async function runAudit(t: Transport, args: AuditArgs,
 	await a.validate();
 	await a.leafProofs();
 	if (a.final !== null)
-		a.answer = a.answerLine(a.groups, a.final);
+		a.answer = shorten(a.answerLine(a.groups, a.final),
+		    limits.findingChars);
 	a.policy();
 	await a.cdsChecks();
 	return a.result(opts.colo);
@@ -2627,5 +2710,8 @@ export function auditText(r: AuditResult): string {
 			for (const l of sec)
 				out.push(`  ${n.padEnd(10)} ${l}`);
 	}
+	if (r.responses_left_out)
+		out.push(`; ${r.responses_left_out} more responses left out: ` +
+		    "too long to show");
 	return out.join("\n") + "\n";
 }

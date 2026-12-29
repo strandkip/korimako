@@ -24,6 +24,7 @@
 import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX, MANY,
     TRANSFERS_PER_HOUR, TRANSFERS_PER_MINUTE } from "./limits.ts";
 import type { Grant } from "./allowance.ts";
+import { clientKey } from "./client.ts";
 import { VERSION, handleRpc } from "./mcp.ts";
 import { aboutHtml, aboutText, wantsHtml } from "./page.ts";
 import type { Transport } from "./query.ts";
@@ -114,7 +115,7 @@ export async function handleRequest(req: Request, env: Env,
 		return new Response("method not allowed\n", { status: 405,
 		    headers: { allow: "POST" } });
 
-	const key = req.headers.get("cf-connecting-ip") ?? "unknown";
+	const key = clientKey(req.headers.get("cf-connecting-ip"));
 	const limited = async (delta: number): Promise<Response | null> => {
 		if (!env.LIMITER ||
 		    (await env.LIMITER.limit({ key, delta })).success)

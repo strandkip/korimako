@@ -88,13 +88,13 @@ Tools:
              a whole zone by AXFR from a server that allows it, with
              TSIG if it asks for a key; up to ${TRANSFER.octets / 1048576} MB
 
-Limits, per client address: ${REQUESTS_PER_MINUTE} requests a minute; ${AUDITS_PER_MINUTE} audits a minute;
+Limits, per client address, or /64 for IPv6: ${REQUESTS_PER_MINUTE} requests a minute; ${AUDITS_PER_MINUTE} audits a minute;
 ${MANY.perMinute} dns_query_many questions a minute; ${TRANSFERS_PER_MINUTE} transfers a minute.
 Limits, for the whole service: ${AUDITS_PER_HOUR} audits an hour; ${MANY.perHour}
 dns_query_many questions an hour; ${TRANSFERS_PER_HOUR} transfers an hour.
 Privacy: queries, answers and TSIG secrets are never logged or kept. To count its
-questions, dns_query_many holds client addresses in memory, for the
-current minute only.
+questions, dns_query_many holds client addresses (the /64 for IPv6) in
+memory, for the current minute only.
 
 Caveats: one vantage point; TCP only, because Workers cannot send UDP;
 name servers on Cloudflare's own addresses cannot be reached, so
@@ -240,11 +240,11 @@ signatures are checked before any of it is shown.</p>
 
 <h2>Limits and privacy</h2>
 <ul>
-<li>${REQUESTS_PER_MINUTE} requests a minute, and ${AUDITS_PER_MINUTE} audits a minute, per client address.</li>
+<li>${REQUESTS_PER_MINUTE} requests a minute, and ${AUDITS_PER_MINUTE} audits a minute, per client address (per /64 for IPv6).</li>
 <li>${AUDITS_PER_HOUR} audits an hour for the whole service.</li>
 <li>For <code>dns_query_many</code>, ${MANY.perMinute} questions a minute per client address, and ${MANY.perHour} an hour for the whole service.</li>
 <li>For <code>dns_transfer</code>, ${TRANSFERS_PER_MINUTE} transfers a minute per client address, and ${TRANSFERS_PER_HOUR} an hour for the whole service, each of at most ${TRANSFER.octets / 1048576} MB.</li>
-<li>Queries, answers and TSIG secrets are never logged or kept. To count its questions, <code>dns_query_many</code> holds client addresses in memory, for the current minute only.</li>
+<li>Queries, answers and TSIG secrets are never logged or kept. To count its questions, <code>dns_query_many</code> holds client addresses, or the /64 of an IPv6 one, in memory, for the current minute only.</li>
 </ul>
 <p class="small">One vantage point, and TCP only, because Workers cannot
 send UDP. Name servers on Cloudflare's own addresses cannot be reached
