@@ -80,6 +80,8 @@ export const LIMITS = {
 	 * be built to need a great many. */
 	sameTag: 4,
 	failedChecks: 1000,
+	/* RRSIGs listed for a zone. */
+	signatures: 200,
 };
 
 const T = {
@@ -181,6 +183,24 @@ interface Zone {
 	failedChecks: number;
 	dsSeen: DS[];
 	done: Set<string>;
+	signatures: Map<string, Signature>;
+	moreSignatures: boolean;	/* than were listed */
+}
+
+/*
+ * What became of one RRSIG. "valid" is that a key the zone publishes
+ * verifies it, which in a bogus zone is not to be trusted; "no-key" that
+ * the zone publishes no such key; "not-checked" that too many had failed.
+ */
+type SigResult = "valid" | "invalid" | "expired" | "not-yet-valid" |
+    "no-key" | "unsupported" | "not-checked";
+
+interface Signature {
+	owner: string;
+	type: string;
+	sig: RRSIG;
+	result: SigResult;
+	recs: Set<Rec>;
 }
 
 class Budget {
@@ -306,6 +326,10 @@ function rrsets(records: Record[]): Set_[] {
 	return [...sets.values()];
 }
 
+function isoTime(seconds: number): string {
+	return new Date(seconds * 1000).toISOString();
+}
+
 function rdataSet(rrs: Record[]): string[] {
 	return [...new Set(rrs.map((r) => r.rdata.toLowerCase()))].sort();
 }
@@ -386,7 +410,8 @@ class Audit {
 			name: lowerName(name), text: nameText(name), parent,
 			servers: [], partial: false, mode: "sampled", viaResolver: false,
 			hidden: false, keys: [], algorithms: new Set(), failedChecks: 0,
-			dsSeen: [], done: new Set(),
+			dsSeen: [], done: new Set(), signatures: new Map(),
+			moreSignatures: false,
 		};
 		this.zones.push(z);
 		return z;
@@ -1662,12 +1687,16 @@ class Audit {
 			const expired: RRSIG[] = [];
 			const algs = new Set<number>();
 			for (const { sig } of mine) {
+				const note = (x: SigResult) =>
+				    this.noteSig(z, r, s, sig, x);
 				const w = sigWindow(sig, now);
 				if (w === null) {
+					note("not-yet-valid");
 					early++;
 					continue;
 				}
 				if (w < 0) {
+					note("expired");
 					expired.push(sig);
 					continue;
 				}
@@ -1676,6 +1705,7 @@ class Audit {
 				    k.algorithm === sig.algorithm)
 				    .slice(0, this.limits.sameTag);
 				if (keys.length === 0) {
+					note("no-key");
 					if (!algorithmKnown(sig.algorithm))
 						unsupported++;
 					else
@@ -1684,7 +1714,7 @@ class Audit {
 				}
 				const data = signedData(sig, s.owner, s.type, 1,
 				    s.rrs.map((x) => x.wire as Uint8Array));
-				let v: string = "invalid";
+				let v: SigResult = "not-checked";
 				for (const k of keys) {
 					if (this.checkedEnough(z, r))
 						break;
@@ -1693,6 +1723,7 @@ class Audit {
 						break;
 					z.failedChecks++;
 				}
+				note(v);
 				if (v === "valid") {
 					algs.add(sig.algorithm);
 					if (good === null || sigWindow(sig, now) as number >
@@ -1726,8 +1757,8 @@ class Audit {
 				    `${what} fails to verify, though another holds`, [r]);
 			if (expired.length > 0) {
 				const by = [...new Set(expired.map((x) => `by key ` +
-				    `${x.keyTag} on ${new Date(x.expiration * 1000)
-				    .toISOString().slice(0, 10)}`))];
+				    `${x.keyTag} on ${isoTime(x.expiration)
+				    .slice(0, 10)}`))];
 				this.find("sig-expired", "warning", z, `an RRSIG over ` +
 				    `${what} has expired, though another holds: ` +
 				    by.slice(0, 4).join(", ") + (by.length > 4 ?
@@ -1779,6 +1810,26 @@ class Audit {
 						nsec3.push(n);
 				}
 		}
+	}
+
+	/*
+	 * Add an RRSIG to z's list. Those alike in all that is listed are one
+	 * entry, whatever their octets: a zone signed as it is asked has a
+	 * new ECDSA signature in every answer. One that holds over what one
+	 * server sent and not over what another did is two, by its result.
+	 */
+	noteSig(z: Zone, r: Rec, s: Set_, sig: RRSIG, result: SigResult): void {
+		const owner = nameText(s.owner), type = typeName(s.type);
+		const k = [owner, type, sig.keyTag, sig.algorithm, sig.inception,
+		    sig.expiration, result].join("|");
+		const x = z.signatures.get(k);
+		if (x !== undefined)
+			x.recs.add(r);
+		else if (z.signatures.size < this.limits.signatures)
+			z.signatures.set(k, { owner, type, sig, result,
+			    recs: new Set([r]) });
+		else
+			z.moreSignatures = true;
 	}
 
 	/* Whether too many checks of z's signatures have failed to make more. */
@@ -2431,6 +2482,16 @@ class Audit {
 				    algorithm: d.algorithm, digest_type: d.digestType })),
 				dnskey: this.allKeys(z).map((k) => ({ key_tag: k.tag,
 				    algorithm: k.algorithm, flags: k.flags })),
+				signatures: [...z.signatures.values()].map((x) => ({
+					owner: x.owner, type: x.type,
+					key_tag: x.sig.keyTag, algorithm: x.sig.algorithm,
+					inception: isoTime(x.sig.inception),
+					expiration: isoTime(x.sig.expiration),
+					result: x.result,
+					responses: [...new Set([...x.recs].map((r) =>
+					    r.response).filter((i) => i !== undefined))],
+				})),
+				...(z.moreSignatures ? { more_signatures: true } : {}),
 			})),
 			queries: this.recs.map((r) => ({
 				/* The walk query through 1.1.1.1 is not the parent's. */
@@ -2593,7 +2654,8 @@ export interface AuditResult {
 
 /*
  * The result without the evidence nobody cites: only the queries named
- * by a finding or a proof, and no responses. A full audit runs to
+ * by a finding or a proof, and no responses, nor which of them held
+ * each signature. A full audit runs to
  * 200,000 characters, past what an agent's client will take.
  */
 export function compact(r: AuditResult): AuditResult {
@@ -2601,7 +2663,10 @@ export function compact(r: AuditResult): AuditResult {
 	    ...r.proofs.flatMap((p) => p.responses)]);
 	const queries = r.queries.filter((q) => cited.has(String(q.id)));
 	const { responses_left_out: left = 0, ...rest } = r;
-	return { ...rest, queries, responses: {}, omitted: {
+	const zones = (rest.zones as { signatures: { responses?: string[] }[] }[])
+	    .map((z) => ({ ...z, signatures: z.signatures.map(
+	    ({ responses: _, ...s }) => s) }));
+	return { ...rest, zones, queries, responses: {}, omitted: {
 	    queries: r.queries.length - queries.length,
 	    responses: Object.keys(r.responses).length + left } };
 }
@@ -2737,6 +2802,8 @@ export function auditText(r: AuditResult): string {
 		    reach: string }[] }[];
 		ds: { key_tag: number; algorithm: number; digest_type: number }[];
 		dnskey: { key_tag: number; algorithm: number; flags: number }[];
+		signatures: { type: string; key_tag: number; result: string }[];
+		more_signatures?: boolean;
 	}[]) {
 		out.push(`${z.zone} (${z.parent ? `parent ${z.parent}, ` : ""}` +
 		    `${z.mode}, ${z.validation}` +
@@ -2756,6 +2823,15 @@ export function auditText(r: AuditResult): string {
 		if (z.dnskey.length > 0)
 			out.push(`  DNSKEY: ${z.dnskey.map((k) => `${k.key_tag} ` +
 			    `${k.algorithm} ${k.flags}`).join(", ")}`);
+		const by = new Map<string, Set<string>>();
+		for (const x of z.signatures) {
+			const k = `${x.key_tag} ${x.result} over `;
+			by.set(k, (by.get(k) ?? new Set()).add(x.type));
+		}
+		if (by.size > 0)
+			out.push(`  RRSIG: ${[...by].map(([k, types]) =>
+			    k + [...types].join(" ")).join(", ")}` +
+			    (z.more_signatures ? ", and more" : ""));
 	}
 	out.push("", `;; QUERIES${r.omitted ? ", those cited" : ""}: id zone ` +
 	    "role server address qname qtype rcode flags nsid ms response");
