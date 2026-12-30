@@ -429,7 +429,7 @@ test("the front page is text for programs and HTML for browsers",
 		assert.match(body, /20000\s+dns_query_many questions an hour/);
 		assert.match(body, /github\.com\/strandkip\/korimako\/issues/);
 		assert.match(body, /jabley@strandkip\.nl/);
-		assert.match(body, /datatracker\.ietf\.org\/ipr\/7392\//);
+		assert.match(body, /19\) is implemented under the free licence in\nVerisign's published terms:\nhttps:\/\/datatracker\.ietf\.org\/ipr\/7392\//);
 		assert.match(body, /korimako \(this one\)/);
 		assert.doesNotMatch(body, /whēkau \(this one\)/);
 		assert.ok(body.indexOf("  korimako (this one)") <
