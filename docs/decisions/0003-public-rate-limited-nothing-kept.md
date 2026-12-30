@@ -53,6 +53,13 @@ million: CNAMEs from one `ip6.arpa` name to another. `dns_query` gives at
 most 250,000 characters of questions, options and records, and says how
 many it left out; `format: wire` still gives the whole message.
 
+## What is kept
+
+Added 30 December 2026: "nothing" is nothing of a client's. The service
+keeps counts for its limits, and IANA's published registries and trust
+anchors, one copy of each, written over daily
+([0008](0008-registries-fetched.md)).
+
 ## Open
 
 - claude.ai connectors all come from Anthropic's addresses, so they
