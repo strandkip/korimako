@@ -280,6 +280,30 @@ test("a bogus zone's own signatures are still checked", async () => {
 	}
 });
 
+test("a KSK's expired RRSIG beside a ZSK's good one is reported", async () => {
+	/* As at dnssec-failed.org on 30 December 2026. */
+	const now = Math.floor(Date.now() / 1000);
+	const ksk = await genKey(13, 257), zsk = await genKey(13, 256);
+	const pair = { exampleKeys: [ksk, zsk] };
+	const past = await build({ ...pair, example: { signWith: [ksk],
+	    inception: now - 40 * 86400, expiration: now - 86400 } });
+	const s = past.example.withSigs("example.test.", T.DNSKEY, true)
+	    .find((x) => x.type === T.RRSIG) as RR;
+	const w = await build({ ...pair, example: { signWith: [zsk] },
+	    exampleDS: [await dsFor("example.test.", keys.other)] });
+	for (const a of ["192.0.2.21", "198.51.100.22"])
+		w.servers[a].mangle = (b, n, t) => n === "example.test." &&
+		    t === T.DNSKEY ? rebuild(b, (o) => { o.answer.push(s); }) : b;
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, w.opts);
+	assert.equal(r.summary.validation, "bogus");
+	assert.deepEqual(codes(r), ["dnskey-unsigned", "ds-no-key",
+	    "sig-expired"], JSON.stringify(r.findings, null, 1));
+	const f = r.findings.find((x) => x.code === "sig-expired");
+	assert.equal(f?.severity, "warning");
+	assert.match(f.message, new RegExp(`DNSKEY .* by key ${ksk.tag} on `));
+});
+
 test("a zone with a DS and no keys has no signatures to miss", async () => {
 	const r = await audit({ exampleKeys: null,
 	    exampleDS: [await dsFor("example.test.", keys.other)] });
