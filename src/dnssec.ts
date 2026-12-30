@@ -315,8 +315,11 @@ function rsaKey(e: Uint8Array, n: Uint8Array, hash: RSAKey["hash"]):
 	if (e.length > MAX_E || n.length > MAX_N)
 		return "unsupported";
 	const k = { n: toBig(n), e: toBig(e), length: n.length, hash };
-	/* With an exponent of 1, anyone could sign. */
-	return k.e > 1n && k.n > k.e ? k : "malformed";
+	/*
+	 * With an exponent of 1, anyone could sign. An even modulus is no
+	 * product of two odd primes, and libraries refuse it.
+	 */
+	return k.e > 1n && k.n > k.e && (k.n & 1n) ? k : "malformed";
 }
 
 /* RFC 8017 section 8.2.2, RSASSA-PKCS1-v1_5. */

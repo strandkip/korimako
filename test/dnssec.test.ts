@@ -258,16 +258,32 @@ test("RSA keys with an exponent that Workers refuses are checked",
 	}
 	const { n, signature } = await rsaSigned(8, 1024, F5, data);
 	/* With an exponent of 1, what should come out is the signature. */
-	const em = Uint8Array.from([0, 1, ...new Array(128 - 3 - 51).fill(255),
-	    0, ...Buffer.from("3031300d060960864801650304020105000420", "hex"),
-	    ...new Uint8Array(await crypto.subtle.digest("SHA-256", data))]);
-	assert.equal(await verify(rsaDnskey(8, [1], n), em), "invalid");
+	const info = [...Buffer.from("3031300d060960864801650304020105000420",
+	    "hex"), ...new Uint8Array(await crypto.subtle.digest("SHA-256",
+	    data))];
+	const padded = (length: number) => Uint8Array.from([0, 1,
+	    ...new Array(length - 3 - 51).fill(255), 0, ...info]);
+	assert.equal(await verify(rsaDnskey(8, [1], n), padded(128)), "invalid");
 	for (const e of [[0], [2], [1, 0, 0, 0, 0]])
 		assert.equal(await verify(rsaDnskey(8, e, n), signature),
 		    "invalid", `${e}`);
-	const even = Uint8Array.from(n);
-	even[127] &= 254;
-	assert.equal(await verify(rsaDnskey(8, F5, even), signature), "invalid");
+	/* A signature that holds, but by a key whose modulus is even. */
+	const octets = (x: bigint) => Uint8Array.from(Buffer.from(
+	    x.toString(16).padStart(258, "0"), "hex"));
+	let two = 0n, d: bigint | null = null;
+	while (d === null) {
+		const k = await crypto.subtle.generateKey({
+		    name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
+		    publicExponent: Uint8Array.of(1, 0, 1), hash: "SHA-256" }, true,
+		    ["sign"]) as CryptoKeyPair;
+		const { p } = await crypto.subtle.exportKey("jwk",
+		    k.privateKey) as { p: string };
+		const prime = big(Uint8Array.from(Buffer.from(p, "base64url")));
+		two = 2n * prime;
+		d = inverse(big(Uint8Array.from(F5)), prime - 1n);
+	}
+	assert.equal(await verify(rsaDnskey(8, F5, octets(two)),
+	    octets(power(big(padded(129)), d, two))), "invalid");
 	/* More than we care to work out. */
 	for (const huge of [rsaDnskey(8, [1, 0, 0, 0, 0, 0, 0, 0, 1], n),
 	    rsaDnskey(8, F5, new Uint8Array(513).fill(255))])
