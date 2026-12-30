@@ -1676,7 +1676,8 @@ class Audit {
 			    z.name));
 			if (mine.length === 0) {
 				if (s.sigs.length === 0 && r.transport === "tcp" &&
-				    !this.servedApart(s.owner, z))
+				    !this.servedApart(s.owner, z) &&
+				    !(r.role === "glue" && this.zoneUnknown(s.owner, z)))
 					this.find("do-ignored", "error", z, `no RRSIG over ` +
 					    `${nameText(s.owner)} ${typeName(s.type)} from a ` +
 					    `server of a signed zone`, [r]);
@@ -1886,6 +1887,19 @@ class Audit {
 		return false;
 	}
 
+	/*
+	 * Whether nothing says which zone a name server's name is in, because
+	 * no SOA query for it was answered with one. The per-address limit skipped
+	 * them all for nz., whose ns1.dns.net.nz. and the rest are in an
+	 * unsigned zone, so data without an RRSIG may be right.
+	 */
+	zoneUnknown(name: Name, z: Zone): boolean {
+		return !this.recs.some((r) => r.zone === z && r.role === "glue" &&
+		    r.qtype === T.SOA && r.msg?.header.aa === true &&
+		    sameName(r.qname, name) && [...r.msg.answer,
+		    ...r.msg.authority].some((x) => x.type === T.SOA));
+	}
+
 	/* The DS RRset for z from its parent, with the RRSIGs checked. */
 	async trustedDS(z: Zone, now: number): Promise<{ ds: DS[]; seen: boolean;
 	    denied: Denial | null; recs: Rec[] }> {
@@ -1990,12 +2004,18 @@ class Audit {
 		const results: { r: Rec; ok: boolean; why: string;
 		    unchecked: boolean }[] = [];
 		let unsupported = checkable.length === 0;
+		const without: Rec[] = [];
 		for (const r of this.recsOf(z, "child", T.DNSKEY)) {
 			const m = r.msg as Message;
 			const set = rrsets(m.answer).find((s) => s.type === T.DNSKEY &&
 			    sameName(s.owner, owner));
-			if (set === undefined)
+			if (set === undefined) {
+				/* An answer that there are none, not a failure. */
+				if (m.rcode === 0 && (m.header.aa ||
+				    z.viaResolver))
+					without.push(r);
 				continue;
+			}
 			const keys = set.rrs.map((x) => parseDNSKEY(x.wire as
 			    Uint8Array)).filter((k): k is DNSKEY => k !== null);
 			const seps: DNSKEY[] = [];
@@ -2063,7 +2083,7 @@ class Audit {
 				this.find("ds-no-key", results.some((x) => x.ok) ?
 				    "notice" : "error", z, `DS ${d.keyTag} ${d.algorithm} ` +
 				    `${d.digestType} matches no DNSKEY at ${z.text}`,
-				    results.map((x) => x.r));
+				    [...results.map((x) => x.r), ...without]);
 		}
 		/*
 		 * A signature this runtime cannot check (Workers has no Ed448)
@@ -2089,9 +2109,13 @@ class Audit {
 			z.state = "indeterminate";
 			this.find("unsupported-by-tool", "notice", z, `${z.text} ` +
 			    `uses an algorithm or digest this tool cannot check`);
-		} else if (results.length === 0)
+		} else if (results.length === 0 && without.length === 0)
 			z.state = "indeterminate";
 		else
+			/*
+			 * With a DS and no DNSKEY RRset, too: RFC 4035 section 5.2
+			 * takes a zone for unsigned only on proof of no DS.
+			 */
 			z.state = "bogus";
 	}
 

@@ -894,12 +894,8 @@ test("a cut served by the parent's own servers is found", async () => {
 	    [".", "test.", "example.test."]);
 });
 
-test("name servers in a separate unsigned zone are not do-ignored", async () => {
-	/*
-	 * nic.test. is its own unsigned zone, delegated insecurely from
-	 * test. and served by test.'s own servers, as nic.io. is under io.
-	 * Their answers for ns1.nic.test. carry no RRSIG, rightly.
-	 */
+/* nic.test., unsigned, as the test below says. */
+async function apart(mangle?: Server["mangle"]): Promise<AuditResult> {
 	const nic: ZoneSpec = {
 		apex: "nic.test.",
 		records: [
@@ -910,11 +906,39 @@ test("name servers in a separate unsigned zone are not do-ignored", async () => 
 			["ns2.nic.test.", T.A, 300, rd.A("198.51.100.12")],
 		],
 	};
-	const r = await audit({ testExtra: [
+	const w = await build({ testExtra: [
 		["nic.test.", T.NS, 3600, rd.NS("ns1.nic.test.")],
 		["nic.test.", T.NS, 3600, rd.NS("ns2.nic.test.")],
 	], testAlso: [nic] });
+	if (mangle !== undefined)
+		for (const a of ["192.0.2.11", "198.51.100.12"])
+			w.servers[a].mangle = mangle;
+	return runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, w.opts);
+}
+
+/* An answer with nothing in it. */
+const empty = (b: Uint8Array, name: string, type: number, rcode = 0) =>
+	encodeResponse({ id: decodeMessage(b).header.id, name, type },
+	    { aa: true, d: true, rcode });
+
+test("name servers in a separate unsigned zone are not do-ignored", async () => {
+	/*
+	 * nic.test. is its own unsigned zone, delegated insecurely from
+	 * test. and served by test.'s own servers, as nic.io. is under io.
+	 * Their answers for ns1.nic.test. carry no RRSIG, rightly.
+	 */
+	const r = await apart();
 	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
+	assert.equal(r.summary.validation, "secure");
+});
+
+test("without an SOA, no name server's name is do-ignored", async () => {
+	/* As for nz., where the per-address limit skips the SOA queries. */
+	const r = await apart((b, name, type) => type === T.SOA &&
+	    /^ns\d\.nic\./.test(name) ? empty(b, name, type, 2) : b);
+	assert.ok(!codes(r).includes("do-ignored"),
+	    JSON.stringify(r.findings, null, 1));
 	assert.equal(r.summary.validation, "secure");
 });
 
@@ -936,6 +960,60 @@ test("a signed zone is still held to its RRSIGs", async () => {
 	const r = await runAudit(w.t, { name: "www.example.test",
 	    families: ["ipv4"] }, w.opts);
 	assert.ok(r.findings.some((f) => f.code === "do-ignored"),
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("a zone with a DS and no DNSKEY RRset is bogus", async () => {
+	/* As servfail.sidnlabs.nl. is, on purpose. */
+	const none = (rcode: number) => audit(both((b, name, type) =>
+	    type === T.DNSKEY ? empty(b, name, type, rcode) : b));
+	const r = await none(0);
+	assert.equal(r.summary.validation, "bogus");
+	assert.ok(r.findings.some((f) => f.code === "ds-no-key" &&
+	    f.severity === "error" && f.evidence.length === 2),
+	    JSON.stringify(r.findings, null, 1));
+	/* Servers that fail say nothing about the keys. */
+	assert.equal((await none(2)).summary.validation, "indeterminate");
+});
+
+test("an SOA for one name server says nothing of another's zone", async () => {
+	/*
+	 * Both names are in test. itself, without RRSIGs. The SOA shows that
+	 * for ns1.nic.test., and is not had for ns2.nic.test.
+	 */
+	const w = await build();
+	for (const a of ["192.0.2.11", "198.51.100.12"])
+		w.servers[a].mangle = (b, name, type) => {
+			if (type === T.SOA && name === "ns2.nic.test.")
+				return empty(b, name, type, 2);
+			if (type !== T.A || !/^ns\d\.nic\./.test(name))
+				return b;
+			const m = decodeMessage(b);
+			return encodeResponse({ id: m.header.id, name, type },
+			    { aa: true, d: true, answer: m.answer.filter((x) =>
+			    x.type !== T.RRSIG).map((x) => ({ name: x.name,
+			    type: x.type, ttl: x.ttl,
+			    rdata: x.wire as Uint8Array })) });
+		};
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, w.opts);
+	const about = r.findings.filter((f) => f.code === "do-ignored")
+	    .map((f) => f.message).join("\n");
+	assert.match(about, /ns1\.nic\.test\. A/);
+	assert.doesNotMatch(about, /ns2\.nic\.test\./);
+});
+
+test("an answer without its RRSIGs needs no SOA to be do-ignored", async () => {
+	const r = await audit(both((b, name, type) => {
+		if (name !== "www.example.test." || type !== T.A)
+			return b;
+		const m = decodeMessage(b);
+		return encodeResponse({ id: m.header.id, name, type }, { aa: true,
+		    d: true, answer: m.answer.filter((x) => x.type !== T.RRSIG)
+		    .map((x) => ({ name: x.name, type: x.type, ttl: x.ttl,
+		    rdata: x.wire as Uint8Array })) });
+	}));
+	assert.ok(codes(r).includes("do-ignored"),
 	    JSON.stringify(r.findings, null, 1));
 });
 
