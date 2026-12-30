@@ -22,8 +22,9 @@
 # or Cloudflare's prefixes have changed since, tests the new one and opens
 # a pull request with it.
 #
-# GitHub starts no workflows for a pull request opened with this token, so
-# the tests run here first; the label "review" asks for Lumo's review.
+# GitHub starts no workflows for what is done with this token, so the tests
+# run here first, and a person has to add the label "review" to have Lumo
+# review it: added here, it would start nothing.
 # "Allow GitHub Actions to create and approve pull requests" has to be on,
 # in the organisation's settings and the repository's.
 
@@ -80,5 +81,5 @@ jobs:
           then
             gh pr create --head "$BRANCH" --base main \
               --title "Refresh the registry snapshot" \
-              --body "IANA, the root hints or Cloudflare's prefixes have changed. The Registry workflow made this with \`make registry\`, and the tests pass with it. Read the difference: a changed level changes what dns_audit says. Merging deploys it."
+              --body "IANA, the root hints or Cloudflare's prefixes have changed. The Registry workflow made this with \`make registry\`, and the tests pass with it. Read the difference: a changed level changes what dns_audit says. Add the label \`review\` for Lumo's review, which nothing else starts. Merging deploys it."
           fi
