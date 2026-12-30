@@ -120,6 +120,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   ML-DSA-44 is the other way about: Workers has it, with the flag
   `webcrypto_modern_algorithms`, and Node.js from version 24, so CI runs
   the tests under 22 and 24.
+- Workers' WebCrypto also refuses RSA exponents past 2^32, which Node.js
+  takes. `src/dnssec.ts` checks signatures by such keys itself, on both.
 - https://dnstest.dev has a zone for each algorithm, valid, invalid and
   expired. Audit them all after a change to validation.
 

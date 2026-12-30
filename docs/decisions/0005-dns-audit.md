@@ -94,6 +94,11 @@ and written out, reported like the query budget. A finding is cut at
   registry cites says (draft-westerbaan-dnssec-mldsa-03): pure ML-DSA
   with an empty context. Workers has it behind the compatibility flag
   `webcrypto_modern_algorithms`. Added 30 December 2026.
+- An RSA key whose exponent is not 3 or 65537 is checked by our own code,
+  with BigInt, since Workers' WebCrypto refuses any exponent past 2^32.
+  One of more than 64 bits, or a modulus of more than 4096, is an
+  algorithm we cannot check. Added 30 December 2026:
+  nic.xn--nqv7fs00ema, whose exponent is 4294967297, was indeterminate.
 - An answer from a resolver can hide several cuts at once. A zone found
   from its signer has the zone that signs its DS, or denies it, for a
   parent, and that zone is walked first; if nothing says which that is,

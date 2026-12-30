@@ -30,7 +30,7 @@
  */
 
 import { base32hex, keyTag, nameWire } from "./rdata.ts";
-import type { Record } from "./wire.ts";
+import { type Record, hex } from "./wire.ts";
 
 const subtle = crypto.subtle;
 
@@ -276,7 +276,65 @@ export type Verdict = "valid" | "invalid" | "unsupported";
  * Imported keys, by algorithm and key bytes. An import that fails for
  * want of support is remembered as null.
  */
-type Imported = CryptoKey | "malformed" | "unsupported";
+type Imported = CryptoKey | RSAKey | "malformed" | "unsupported";
+
+/*
+ * An RSA key with an exponent other than 3 and 65537, which are all that
+ * Workers' WebCrypto promises: it refuses any past 2^32. 4294967297 is in
+ * use, though: of some 110 zones tried on 30 December 2026, two had it,
+ * and one of those was a TLD's own nic. zone. Checking a signature is one
+ * modular exponentiation, and its numbers are public, so we do it.
+ */
+interface RSAKey {
+	n: bigint;
+	e: bigint;
+	length: number;		/* of the modulus, in octets */
+	hash: "SHA-1" | "SHA-256" | "SHA-512";
+}
+
+/* What a check may cost: 64 squarings of 4096 bits. */
+const MAX_E = 8, MAX_N = 512;
+
+/* RFC 8017 section 9.2, note 1: the DigestInfo before each hash. */
+const DIGEST_INFO = {
+	"SHA-1": "3021300906052b0e03021a05000414",
+	"SHA-256": "3031300d060960864801650304020105000420",
+	"SHA-512": "3051300d060960864801650304020305000440",
+};
+
+const toBig = (b: Uint8Array) => BigInt(`0x0${hex(b)}`);
+
+function rsaKey(e: Uint8Array, n: Uint8Array, hash: RSAKey["hash"]):
+    RSAKey | "malformed" | "unsupported" {
+	const strip = (b: Uint8Array) => {
+		const i = b.findIndex((x) => x !== 0);
+		return i < 0 ? b.subarray(b.length) : b.subarray(i);
+	};
+	e = strip(e);
+	n = strip(n);
+	if (e.length > MAX_E || n.length > MAX_N)
+		return "unsupported";
+	const k = { n: toBig(n), e: toBig(e), length: n.length, hash };
+	/* With an exponent of 1, anyone could sign. */
+	return k.e > 1n && k.n > k.e ? k : "malformed";
+}
+
+/* RFC 8017 section 8.2.2, RSASSA-PKCS1-v1_5. */
+async function rsaVerify(k: RSAKey, signature: Uint8Array,
+    data: Uint8Array): Promise<boolean> {
+	const info = DIGEST_INFO[k.hash] + hex(await sha(k.hash, data));
+	const pad = k.length - 3 - info.length / 2;
+	const s = toBig(signature);
+	if (signature.length !== k.length || s >= k.n || pad < 8)
+		return false;
+	let m = 1n, b = s;
+	for (let e = k.e; e > 0n; e >>= 1n) {
+		if (e & 1n)
+			m = m * b % k.n;
+		b = b * b % k.n;
+	}
+	return m === BigInt(`0x0001${"ff".repeat(pad)}00${info}`);
+}
 
 export class KeyCache {
 	private keys = new Map<string, Promise<Imported>>();
@@ -302,6 +360,9 @@ async function importKey(k: DNSKEY): Promise<Imported> {
 		const r = rsaParts(k.key);
 		if (r === null)
 			throw new Error("malformed RSA key");
+		if (![3n, 65537n].includes(toBig(r.e)))
+			return rsaKey(r.e, r.n, (a.imp as { hash: RSAKey["hash"] })
+			    .hash);
 		return subtle.importKey("jwk", { kty: "RSA", n: b64url(r.n),
 		    e: b64url(r.e), ext: true }, a.imp, false, ["verify"]);
 	}
@@ -369,6 +430,9 @@ export async function verifySig(cache: KeyCache, key: DNSKEY,
 		return "invalid";
 	if (k === "unsupported")
 		return "unsupported";
+	if ("n" in k)
+		return await rsaVerify(k, sig.signature, data) ? "valid" :
+		    "invalid";
 	try {
 		return await subtle.verify(a.ver, k, toBuf(sig.signature),
 		    toBuf(data)) ? "valid" : "invalid";
