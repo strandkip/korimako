@@ -90,6 +90,13 @@ and written out, reported like the query budget. A finding is cut at
   or a key with no signature in date, is an error. Added 30 December
   2026: alg18.dnstest.dev was said to have no DNSKEY matching its DS, and
   to have no signatures.
+- Such an error does not make the zone bogus if none of its DS records
+  names an algorithm that the runtime can check. RFC 4035 section 5.2
+  (and RFC 6840 section 5.2) has a validator without the algorithms take
+  the zone for unsigned, whatever its keys, while one that has them finds
+  it bogus. So the zone is indeterminate, and a notice says why. Added
+  30 December 2026: a zone whose only DS had algorithm 23 was said to be
+  bogus.
 - ML-DSA-44, algorithm 18, is verified as the document that IANA's
   registry cites says (draft-westerbaan-dnssec-mldsa-03): pure ML-DSA
   with an empty context. Workers has it behind the compatibility flag

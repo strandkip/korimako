@@ -2079,6 +2079,11 @@ class Audit {
 		const results: { r: Rec; ok: boolean; why: string;
 		    unchecked: boolean }[] = [];
 		let unsupported = checkable.length === 0;
+		/* Whether any DS names an algorithm that we can check. */
+		let judged = false;
+		for (const d of checkable)
+			if (await this.cache.supports(d.algorithm))
+				judged = true;
 		const without: Rec[] = [];
 		for (const r of this.recsOf(z, "child", T.DNSKEY)) {
 			const m = r.msg as Message;
@@ -2186,7 +2191,18 @@ class Audit {
 			    `uses an algorithm or digest this tool cannot check`);
 		} else if (results.length === 0 && without.length === 0)
 			z.state = "indeterminate";
-		else
+		else if (!judged) {
+			/*
+			 * A validator with the algorithm finds this zone bogus, and
+			 * one without it takes the zone for unsigned.
+			 */
+			z.state = "indeterminate";
+			this.find("unsupported-by-tool", "notice", z, `every DS for ` +
+			    `${z.text} names an algorithm this tool cannot check; ` +
+			    `a validator that cannot either should treat the zone as ` +
+			    `unsigned, and one that can will find it bogus`, [],
+			    "RFC 4035 section 5.2");
+		} else
 			/*
 			 * With a DS and no DNSKEY RRset, too: RFC 4035 section 5.2
 			 * takes a zone for unsigned only on proof of no DS.
