@@ -174,6 +174,122 @@ test("canonical RDATA expands and lowercases names, but not in NSEC", () => {
 	assert.equal(new TextDecoder().decode(nsec.subarray(5, 12)), "Example");
 });
 
+const big = (b: Uint8Array) => BigInt(`0x${Buffer.from(b).toString("hex")}`);
+
+function power(b: bigint, e: bigint, n: bigint): bigint {
+	let r = 1n;
+	for (; e > 0n; e >>= 1n, b = b * b % n)
+		if (e & 1n)
+			r = r * b % n;
+	return r;
+}
+
+/* The inverse of a modulo m; null if there is none. */
+function inverse(a: bigint, m: bigint): bigint | null {
+	let [r, s, x, y] = [m, a % m, 0n, 1n];
+	while (s > 0n)
+		[r, s, x, y] = [s, r % s, y, x - r / s * y];
+	return r === 1n ? (x + m) % m : null;
+}
+
+/*
+ * A DNSKEY with this exponent, and a signature with it over data. Node.js
+ * makes no key with an exponent past 2^32, so it signs with 65537, and
+ * that signature is turned into the one that the other exponent makes: what
+ * is signed, padding and all, is Node's work and not ours.
+ */
+async function rsaSigned(a: number, bits: number, e: number[],
+    data: Uint8Array): Promise<{ n: Uint8Array; signature: Uint8Array;
+    key: ReturnType<typeof rsaDnskey> }> {
+	const hash = { 5: "SHA-1", 8: "SHA-256", 10: "SHA-512" }[a] as string;
+	const k = await crypto.subtle.generateKey({ name: "RSASSA-PKCS1-v1_5",
+	    modulusLength: bits, publicExponent: Uint8Array.of(1, 0, 1), hash },
+	    true, ["sign", "verify"]) as CryptoKeyPair;
+	const j = await crypto.subtle.exportKey("jwk", k.privateKey) as
+	    { n: string; p: string; q: string };
+	const [n, p, q] = [j.n, j.p, j.q].map((x) =>
+	    Uint8Array.from(Buffer.from(x, "base64url")));
+	const d = inverse(big(Uint8Array.from(e)), (big(p) - 1n) *
+	    (big(q) - 1n));
+	if (d === null)		/* they share a factor: another key */
+		return rsaSigned(a, bits, e, data);
+	const theirs = new Uint8Array(await crypto.subtle.sign(
+	    "RSASSA-PKCS1-v1_5", k.privateKey, data));
+	const s = power(power(big(theirs), 65537n, big(n)), d, big(n));
+	const signature = Uint8Array.from(Buffer.from(s.toString(16)
+	    .padStart(2 * n.length, "0"), "hex"));
+	return { n, signature, key: rsaDnskey(a, e, n) };
+}
+
+const rsaDnskey = (a: number, e: number[], n: Uint8Array) =>
+    parseDNSKEY(Uint8Array.from([1, 1, 3, a, e.length, ...e, ...n]))!;
+
+test("RSA keys with an exponent that Workers refuses are checked",
+    async () => {
+	const data = new TextEncoder().encode("signed");
+	const F5 = [1, 0, 0, 0, 1];
+	const verify = (key: ReturnType<typeof rsaDnskey>,
+	    signature: Uint8Array, over = data) => verifySig(new KeyCache(), key,
+	    { ...rootSig(), algorithm: key.algorithm, signature }, over);
+	for (const [a, bits, e] of [[5, 1024, F5], [8, 1024, F5],
+	    [8, 1032, [17]], [8, 4096, F5], [10, 2048, F5]] as
+	    [number, number, number[]][]) {
+		const { key, signature, n } = await rsaSigned(a, bits, e, data);
+		assert.equal(await verify(key, signature), "valid", `${a} ${bits}`);
+		/* Zeros before either number change nothing. */
+		assert.equal(await verify(rsaDnskey(a, [0, ...e],
+		    Uint8Array.from([0, ...n])), signature), "valid");
+		assert.equal(await verify(key, signature, new Uint8Array(6)),
+		    "invalid");
+		for (const at of [0, 9, signature.length - 1]) {
+			const s = Uint8Array.from(signature);
+			s[at] ^= 1;
+			assert.equal(await verify(key, s), "invalid");
+		}
+		assert.equal(await verify(key, signature.subarray(1)), "invalid");
+		assert.equal(await verify(key, Uint8Array.from([0,
+		    ...signature])), "invalid");
+		assert.equal(await verify(key, new Uint8Array(0)), "invalid");
+		/* The same number plus the modulus, if that fits. */
+		const over = (big(signature) + big(n)).toString(16);
+		if (over.length === 2 * n.length)
+			assert.equal(await verify(key, Uint8Array.from(
+			    Buffer.from(over, "hex"))), "invalid");
+	}
+	const { n, signature } = await rsaSigned(8, 1024, F5, data);
+	/* With an exponent of 1, what should come out is the signature. */
+	const info = [...Buffer.from("3031300d060960864801650304020105000420",
+	    "hex"), ...new Uint8Array(await crypto.subtle.digest("SHA-256",
+	    data))];
+	const padded = (length: number) => Uint8Array.from([0, 1,
+	    ...new Array(length - 3 - 51).fill(255), 0, ...info]);
+	assert.equal(await verify(rsaDnskey(8, [1], n), padded(128)), "invalid");
+	for (const e of [[0], [2], [1, 0, 0, 0, 0]])
+		assert.equal(await verify(rsaDnskey(8, e, n), signature),
+		    "invalid", `${e}`);
+	/* A signature that holds, but by a key whose modulus is even. */
+	const octets = (x: bigint) => Uint8Array.from(Buffer.from(
+	    x.toString(16).padStart(258, "0"), "hex"));
+	let two = 0n, d: bigint | null = null;
+	while (d === null) {
+		const k = await crypto.subtle.generateKey({
+		    name: "RSASSA-PKCS1-v1_5", modulusLength: 2048,
+		    publicExponent: Uint8Array.of(1, 0, 1), hash: "SHA-256" }, true,
+		    ["sign"]) as CryptoKeyPair;
+		const { p } = await crypto.subtle.exportKey("jwk",
+		    k.privateKey) as { p: string };
+		const prime = big(Uint8Array.from(Buffer.from(p, "base64url")));
+		two = 2n * prime;
+		d = inverse(big(Uint8Array.from(F5)), prime - 1n);
+	}
+	assert.equal(await verify(rsaDnskey(8, F5, octets(two)),
+	    octets(power(big(padded(129)), d, two))), "invalid");
+	/* More than we care to work out. */
+	for (const huge of [rsaDnskey(8, [1, 0, 0, 0, 0, 0, 0, 0, 1], n),
+	    rsaDnskey(8, F5, new Uint8Array(513).fill(255))])
+		assert.equal(await verify(huge, signature), "unsupported");
+});
+
 test("the registry snapshot holds only RFC 9904 levels", () => {
 	const levels = ["MUST", "MUST NOT", "RECOMMENDED", "NOT RECOMMENDED",
 	    "MAY"];
