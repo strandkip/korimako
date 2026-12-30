@@ -429,6 +429,7 @@ test("the front page is text for programs and HTML for browsers",
 		assert.match(body, /20000\s+dns_query_many questions an hour/);
 		assert.match(body, /github\.com\/strandkip\/korimako\/issues/);
 		assert.match(body, /jabley@strandkip\.nl/);
+		assert.match(body, /datatracker\.ietf\.org\/ipr\/7392\//);
 		assert.match(body, /korimako \(this one\)/);
 		assert.doesNotMatch(body, /whēkau \(this one\)/);
 		assert.ok(body.indexOf("  korimako (this one)") <
@@ -448,6 +449,7 @@ test("the front page is text for programs and HTML for browsers",
 	assert.match(html, /src="\/strandkip\.svg"/);
 	assert.match(html, /href="mailto:jabley@strandkip\.nl"/);
 	assert.match(html, /korimako\/issues">issue</);
+	assert.match(html, /ietf\.org\/ipr\/7392\/">Verisign's published terms</);
 	assert.match(html, /<strong>korimako<\/strong> \(this one\)/);
 	assert.match(html, /<a href="https:\/\/whekau\.mcp\.strandkip\.nl\/">whēkau<\/a>: the IETF and IANA, for agents<\/li>/);
 	assert.match(html, /<a href="https:\/\/tieke\.mcp\.strandkip\.nl\/">tīeke<\/a>: DNS mailing lists, for agents<\/li>/);
