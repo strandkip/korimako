@@ -39,8 +39,8 @@ import { COMPILED } from "../src/iana.ts";
 import type { Level } from "../src/registry.ts";
 import { keyTag } from "../src/rdata.ts";
 import {
-	type NSEC, type NSEC3, TypeMap, base32hex, lowerName, nsec3Hash,
-	proveNSEC, proveNSEC3,
+	KeyCache, type NSEC, type NSEC3, TypeMap, base32hex, lowerName,
+	nsec3Hash, proveNSEC, proveNSEC3,
 } from "../src/dnssec.ts";
 import { type Record, decodeMessage, parseName } from "../src/wire.ts";
 
@@ -849,12 +849,40 @@ test("an algorithm the tool does not know leaves a zone unjudged", async () => {
 	const now = Math.floor(Date.now() / 1000);
 	const old = await audit({ exampleKeys: [k], example: {
 	    inception: now - 40 * 86400, expiration: now - 86400 } });
-	assert.equal(old.summary.validation, "bogus");
+	assert.equal(old.summary.validation, "indeterminate");
 	assert.ok(codes(old).includes("dnskey-unsigned"));
-	const lost = await audit({ exampleKeys: [k], exampleDS:
-	    [await dsFor("example.test.", await strange())] });
-	assert.equal(lost.summary.validation, "bogus");
-	assert.ok(codes(lost).includes("ds-no-key"));
+	/*
+	 * No key for the DS, as TLDs have for algorithms 23 and 253: unsigned to
+	 * a validator without the algorithm, and bogus to one with it.
+	 */
+	const other = await dsFor("example.test.", await strange());
+	for (const exampleKeys of [[k], [keys.example]]) {
+		const lost = await audit({ exampleKeys, exampleDS: [other] });
+		assert.equal(lost.summary.validation, "indeterminate");
+		assert.ok(codes(lost).includes("ds-no-key"));
+		assert.equal(lost.findings.filter((f) => f.code ===
+		    "unsupported-by-tool").length, 1);
+	}
+	/* Beside a DS that can be checked and matches nothing, it is bogus. */
+	const both = await audit({ exampleKeys: [keys.example], exampleDS:
+	    [other, await dsFor("example.test.", await genKey(13))] });
+	assert.equal(both.summary.validation, "bogus");
+});
+
+test("what the runtime can check is asked of the runtime", async () => {
+	const c = new KeyCache();
+	for (const a of [5, 7, 8, 10, 13, 14, 15, 16])
+		assert.equal(await c.supports(a), true, `${a}`);
+	for (const a of [1, 12, 17, 19, 23, 253])
+		assert.equal(await c.supports(a), false, `${a}`);
+	const imp = crypto.subtle.importKey;
+	crypto.subtle.importKey = () => Promise.reject(new DOMException("no",
+	    "NotSupportedError"));
+	try {
+		assert.equal(await new KeyCache().supports(16), false);
+	} finally {
+		crypto.subtle.importKey = imp;
+	}
 });
 
 test("a DS digest the tool cannot compute is no error", async () => {

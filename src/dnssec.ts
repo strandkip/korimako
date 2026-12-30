@@ -353,6 +353,21 @@ export class KeyCache {
 		}
 		return p;
 	}
+
+	/*
+	 * Whether this runtime can check an algorithm at all, by importing a
+	 * key of nothing but zeros. RSA and ECDSA it always can.
+	 */
+	async supports(algorithm: number): Promise<boolean> {
+		const a = ALGOS[algorithm];
+		if (a === undefined)
+			return false;
+		if (a.rsa || a.ec !== undefined)
+			return true;
+		const key = new Uint8Array(a.public ?? (algorithm === 16 ? 57 : 32));
+		return await this.get({ flags: 0x0100, protocol: 3, algorithm, key,
+		    tag: 0, rdata: key }) !== "unsupported";
+	}
 }
 
 async function importKey(k: DNSKEY): Promise<Imported> {
