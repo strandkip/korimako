@@ -87,7 +87,7 @@ export const LIMITS = {
 
 const T = {
 	A: 1, NS: 2, CNAME: 5, SOA: 6, DNAME: 39, AAAA: 28, DS: 43,
-	RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, NSEC3PARAM: 51,
+	OPT: 41, RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, NSEC3PARAM: 51,
 	CDS: 59, CDNSKEY: 60, ANY: 255,
 };
 
@@ -2874,7 +2874,12 @@ export function auditArgs(args: AuditArgs,
 	const qtype = typeNumber(typeArg);
 	if (qtype === undefined)
 		throw new DnsInputError(`unknown type ${typeArg}`);
-	if ([251, 252, 255, 41].includes(qtype))
+	/*
+	 * Not a type that a zone holds (RFC 6895 section 3.1), nor RRSIG, which
+	 * nothing signs, so that there would be nothing to validate.
+	 */
+	if (qtype === 0 || qtype === T.OPT || qtype === T.RRSIG ||
+	    qtype >= 128 && qtype <= 255)
 		throw new DnsInputError(`${typeArg} cannot be audited`);
 	if (args.thorough !== undefined && typeof args.thorough !== "boolean")
 		throw new DnsInputError("thorough must be true or false");

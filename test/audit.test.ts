@@ -1504,8 +1504,11 @@ test("the answer is given in one line", async () => {
 test("arguments are checked", async () => {
 	const w = await build();
 	await assert.rejects(runAudit(w.t, {}, w.opts), /name is required/);
-	await assert.rejects(runAudit(w.t, { name: "x.", type: "AXFR" },
-	    w.opts), /cannot be audited/);
+	for (const type of ["AXFR", "ANY", "OPT", "RRSIG", "TYPE0", "TYPE128"])
+		await assert.rejects(runAudit(w.t, { name: "x.", type }, w.opts),
+		    /cannot be audited/, type);
+	for (const type of ["TYPE127", "URI", "NSEC"])
+		assert.ok(await runAudit(w.t, { name: "test.", type }, w.opts));
 	await assert.rejects(runAudit(w.t, { name: "x.", max_queries: 5000 },
 	    w.opts), /at most 1000/);
 	await assert.rejects(runAudit(w.t, { name: "x.", families: ["ipv5"] },
