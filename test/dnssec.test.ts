@@ -36,7 +36,8 @@ import { base32hex, canonicalRdata, nameWire } from "../src/rdata.ts";
 import {
 	ALGORITHMS, ALGORITHM_NAMES, DIGESTS, TRUST_ANCHORS,
 } from "../src/registry.ts";
-import { names, parseCSV, renderNames, table } from "../tools/registry.ts";
+import { names, parseCSV, table } from "../src/iana.ts";
+import { renderNames } from "../tools/registry.ts";
 import { parseName } from "../src/wire.ts";
 
 /*

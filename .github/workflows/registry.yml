@@ -18,9 +18,11 @@
 # distribute it for any purpose without restriction. The disclaimer
 # above applies to it too.
 
-# Once a week, regenerates src/registry.ts and fails if IANA, the root
-# hints or Cloudflare's prefixes have changed since the snapshot. On a
-# failure, run `make registry` and open a pull request with the diff.
+# Once a week, regenerates src/registry.ts and fails if the trust anchors,
+# the root hints or Cloudflare's prefixes have changed since the snapshot.
+# On a failure, run `make registry` and open a pull request with the diff.
+# The algorithm and digest registries, which come first in the file, are
+# not compared: korimako fetches those itself (decision 0008).
 
 name: Registry
 
@@ -41,4 +43,11 @@ jobs:
         with:
           node-version: 22
       - run: make registry
-      - run: git diff --exit-code src/registry.ts
+      - run: |
+          rest() {
+            sed -n '/^export interface TrustAnchor/,$p'
+          }
+          git show HEAD:src/registry.ts | rest >/tmp/was
+          rest <src/registry.ts >/tmp/is
+          test -s /tmp/was
+          diff -u /tmp/was /tmp/is

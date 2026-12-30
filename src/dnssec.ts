@@ -47,7 +47,7 @@ export function lowerName(n: Name): Name {
 	});
 }
 
-function cmpBytes(a: Uint8Array, b: Uint8Array): number {
+export function cmpBytes(a: Uint8Array, b: Uint8Array): number {
 	const n = Math.min(a.length, b.length);
 	for (let i = 0; i < n; i++)
 		if (a[i] !== b[i])

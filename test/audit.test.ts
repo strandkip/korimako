@@ -35,6 +35,8 @@ import {
 	bitmap, genKey, rd, sign, world,
 } from "./world.ts";
 import { typeName } from "../src/constants.ts";
+import { COMPILED } from "../src/iana.ts";
+import type { Level } from "../src/registry.ts";
 import { keyTag } from "../src/rdata.ts";
 import {
 	type NSEC, type NSEC3, TypeMap, base32hex, lowerName, nsec3Hash,
@@ -882,6 +884,29 @@ test("algorithms not for signing zones leave a zone unsigned", async () => {
 	const r = await audit({ exampleDS: [ds] });
 	assert.equal(r.summary.validation, "insecure");
 	assert.ok(codes(r).includes("digest-unassigned"));
+});
+
+test("an audit goes by the registries it is given", async () => {
+	const w = await build();
+	const { algorithms, digests } = COMPILED;
+	const registries = {
+		algorithms: { ...algorithms, updated: "2027-02-01",
+		    fetched: "2027-02-02T00:00:00.000Z",
+		    policy: { ...algorithms.policy, 13: {
+		    ...algorithms.policy[13], use: ["MUST NOT", "RECOMMENDED"] as
+		    [Level, Level] } } },
+		digests,
+		anchors: { updated: "", fetched: null, anchors: w.opts.anchors },
+	};
+	const { anchors: _, ...opts } = w.opts;
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, { ...opts, registries });
+	assert.equal(r.summary.validation, "secure");
+	assert.ok(codes(r).includes("algorithm-must-not-sign"));
+	const p = r.policy as { dns_sec_alg_numbers: string; fetched: object };
+	assert.equal(p.dns_sec_alg_numbers, "2027-02-01");
+	assert.deepEqual(p.fetched, { algorithms: "2027-02-02T00:00:00.000Z",
+	    digests: null, trust_anchors: null });
 });
 
 test("each audit says what the registry said of what it saw", async () => {

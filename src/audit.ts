@@ -46,10 +46,9 @@ import {
 	signedData, signedLabels, verifySig,
 } from "./dnssec.ts";
 import { RESOLVERS, type Transport, isIPv6 } from "./query.ts";
+import { COMPILED, type Registries, inForce } from "./iana.ts";
 import {
-	ALGORITHMS, ALGORITHMS_UPDATED, ALGORITHM_NAMES, DIGESTS,
-	DIGESTS_UPDATED, type Policy, ROOT_HINTS, ROOT_HINTS_VERSION,
-	TRUST_ANCHORS,
+	type Policy, ROOT_HINTS, ROOT_HINTS_VERSION, type TrustAnchor,
 } from "./registry.ts";
 import {
 	DnsInputError, DnsParseError, type Message, type Record,
@@ -120,7 +119,9 @@ export interface AuditOptions {
 	limits?: Partial<typeof LIMITS>;
 	/* Stand-ins for the root hints and trust anchors, for the tests. */
 	hints?: { name: string; addresses: string[] }[];
-	anchors?: typeof TRUST_ANCHORS;
+	anchors?: TrustAnchor[];
+	/* IANA's registries as last fetched, not as compiled in. */
+	registries?: Registries;
 }
 
 type Source = "hints" | "glue" | "child" | "resolver";
@@ -368,7 +369,8 @@ class Audit {
 	answer = "";
 	groups = new Map<string, Rec[]>();	/* the final answers, alike */
 	hints = ROOT_HINTS;
-	anchors = TRUST_ANCHORS;
+	anchors = COMPILED.anchors.anchors;
+	registries = COMPILED;
 
 	constructor(t: Transport, qname: Name, qtype: number, thorough: boolean,
 	    families: Set<4 | 6>, limits: typeof LIMITS, maxQueries: number,
@@ -1997,11 +1999,22 @@ class Audit {
 		return { ds, seen, denied, recs };
 	}
 
+	/* What the registries say, by number. */
+	get algorithms(): { [n: number]: Policy } {
+		return this.registries.algorithms.policy;
+	}
+
+	get names(): { [n: number]: [string, string] } {
+		return this.registries.algorithms.names;
+	}
+
+	get digests(): { [n: number]: Policy } {
+		return this.registries.digests.policy;
+	}
+
 	/* The trust anchors in force at now, by their validFrom and validUntil. */
-	liveAnchors(now: number): typeof TRUST_ANCHORS {
-		return this.anchors.filter((a) =>
-		    (a.validFrom === undefined || Date.parse(a.validFrom) <= now) &&
-		    (a.validUntil === undefined || Date.parse(a.validUntil) > now));
+	liveAnchors(now: number): TrustAnchor[] {
+		return this.anchors.filter((a) => inForce(a, now));
 	}
 
 	async validateZone(z: Zone, now: number): Promise<void> {
@@ -2043,8 +2056,8 @@ class Audit {
 		/* RFC 4035 section 5.2, with the registry deciding support. */
 		const may = (p: Policy | undefined) => p !== undefined &&
 		    p.use[1] !== "MUST NOT";
-		const usable = ds.filter((d) => may(DIGESTS[d.digestType]) &&
-		    may(ALGORITHMS[d.algorithm]));
+		const usable = ds.filter((d) =>
+		    may(this.digests[d.digestType]) && may(this.algorithms[d.algorithm]));
 		if (usable.length === 0) {
 			z.state = "insecure";
 			this.find("digest-treated-insecure", "error", z, `every DS ` +
@@ -2289,7 +2302,7 @@ class Audit {
 
 	/* An algorithm that the registry has no levels for. */
 	unlisted(z: Zone, what: string, a: number): void {
-		const n = ALGORITHM_NAMES[a];
+		const n = this.names[a];
 		if (n === undefined)
 			this.find("algorithm-unassigned", "warning", z, `${what} ` +
 			    `names algorithm ${a}, which is not in the registry`,
@@ -2323,14 +2336,14 @@ class Audit {
 		    .map((n) => [n, f(n)]));
 		return {
 			algorithms: of(algs, (n) => ({
-				name: ALGORITHM_NAMES[n]?.[0] ?? null,
-				description: ALGORITHM_NAMES[n]?.[1] ?? null,
-				signing: ALGORITHMS[n]?.use[0] ?? null,
-				validation: ALGORITHMS[n]?.use[1] ?? null })),
+				name: this.names[n]?.[0] ?? null,
+				description: this.names[n]?.[1] ?? null,
+				signing: this.algorithms[n]?.use[0] ?? null,
+				validation: this.algorithms[n]?.use[1] ?? null })),
 			digests: of(digs, (n) => ({
-				name: DIGESTS[n]?.name ?? null,
-				delegation: DIGESTS[n]?.use[0] ?? null,
-				validation: DIGESTS[n]?.use[1] ?? null })),
+				name: this.digests[n]?.name ?? null,
+				delegation: this.digests[n]?.use[0] ?? null,
+				validation: this.digests[n]?.use[1] ?? null })),
 		};
 	}
 
@@ -2338,7 +2351,7 @@ class Audit {
 		for (const z of this.zones) {
 			const algs = z.algorithms;
 			for (const a of algs) {
-				const p = ALGORITHMS[a];
+				const p = this.algorithms[a];
 				if (p === undefined)
 					this.unlisted(z, "DNSKEY", a);
 				else if (p.use[0] === "MUST NOT")
@@ -2353,19 +2366,20 @@ class Audit {
 			}
 			const list = [...algs];
 			if (list.length > 0 && z.dsSeen.length > 0 &&
-			    list.every((a) => ALGORITHMS[a]?.use[1] === "MUST NOT"))
+			    list.every((a) => this.algorithms[a]?.use[1] ===
+			    "MUST NOT"))
 				this.find("algorithm-treated-insecure", "error", z,
 				    `every algorithm in the DNSKEY RRset is Use for ` +
 				    `DNSSEC Validation: MUST NOT, so validators treat ` +
 				    `the zone as unsigned`, [], "RFC 9904");
 			else if (list.length > 0 && list.every((a) =>
-			    ALGORITHMS[a]?.use[1] === "MAY"))
+			    this.algorithms[a]?.use[1] === "MAY"))
 				this.find("algorithm-validation-optional", "warning", z,
 				    `every algorithm in the DNSKEY RRset is Use for ` +
 				    `DNSSEC Validation: MAY, so many validators may ` +
 				    `treat the zone as unsigned`, [], "RFC 9904");
 			for (const d of z.dsSeen) {
-				const p = DIGESTS[d.digestType];
+				const p = this.digests[d.digestType];
 				if (p === undefined)
 					this.find("digest-unassigned", "warning", z, `DS ` +
 					    `digest type ${d.digestType} is not in the ` +
@@ -2375,7 +2389,7 @@ class Audit {
 					    `DS ${d.keyTag} uses ${p.name} (${d.digestType}); ` +
 					    `the registry says Use for DNSSEC Delegation: ` +
 					    `MUST NOT`, [], "RFC 9904");
-				if (ALGORITHMS[d.algorithm] === undefined)
+				if (this.algorithms[d.algorithm] === undefined)
 					this.unlisted(z, `DS ${d.keyTag}`, d.algorithm);
 			}
 			/*
@@ -2579,8 +2593,14 @@ class Audit {
 			},
 			budget: { queries: this.budget.used, max_queries:
 			    this.budget.max, exhausted: skipped.length > 0 },
-			policy: { dns_sec_alg_numbers: ALGORITHMS_UPDATED,
-			    ds_rr_types: DIGESTS_UPDATED,
+			policy: { dns_sec_alg_numbers:
+			    this.registries.algorithms.updated,
+			    ds_rr_types: this.registries.digests.updated,
+			    /* When each was fetched; null for a compiled copy. */
+			    fetched: { algorithms:
+			    this.registries.algorithms.fetched,
+			    digests: this.registries.digests.fetched,
+			    trust_anchors: this.registries.anchors.fetched },
 			    root_hints: ROOT_HINTS_VERSION,
 			    trust_anchors: this.liveAnchors(this.t.now()).map((a) =>
 			    a.keyTag), ...this.named() },
@@ -2854,6 +2874,10 @@ export async function runAudit(t: Transport, args: AuditArgs,
 	    limits, maxQueries, timeMs);
 	if (opts.hints)
 		a.hints = opts.hints;
+	if (opts.registries) {
+		a.registries = opts.registries;
+		a.anchors = opts.registries.anchors.anchors;
+	}
 	if (opts.anchors)
 		a.anchors = opts.anchors;
 	await a.walk();
