@@ -264,6 +264,10 @@ copied unchanged from strandkip/private, `graphics/`. The Poppins fonts
 are subsets of the originals, under the SIL Open Font License in
 `public/Poppins-OFL.txt`.
 
+[MTL](https://datatracker.ietf.org/doc/draft-kaizer-dnsop-ml-dsa-mtl-dnssec/)
+(DNSSEC algorithm 19) is implemented under the free licence in
+[Verisign's published terms](https://datatracker.ietf.org/ipr/7392/).
+
 This repository follows the
 [Strandkip conventions](https://github.com/strandkip/conventions),
 except where [docs/decisions](docs/decisions/) says otherwise.

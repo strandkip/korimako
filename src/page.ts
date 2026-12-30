@@ -31,6 +31,10 @@ import { AUDITS_PER_MINUTE, AUDITS_PER_HOUR, MANY, REQUESTS_PER_MINUTE,
 
 const SOURCE = "https://github.com/strandkip/korimako";
 const ISSUES = `${SOURCE}/issues`;
+/* Algorithm 19, and Verisign's terms for it (decision 0009). */
+const MTL = "https://datatracker.ietf.org/doc/" +
+    "draft-kaizer-dnsop-ml-dsa-mtl-dnssec/";
+const MTL_TERMS = "https://datatracker.ietf.org/ipr/7392/";
 const CONTACT = "jabley@strandkip.nl";
 
 /*
@@ -112,6 +116,10 @@ or send e-mail to ${CONTACT}.
 
 Source, licence (ISC) and the AI-assistance disclosure:
 ${SOURCE}
+
+MTL (DNSSEC algorithm 19) is implemented under the free licence in
+Verisign's published terms:
+${MTL_TERMS}
 `;
 }
 
@@ -270,6 +278,8 @@ one calls and others answer.</p>
 <a href="${SOURCE}">Source, ISC licence and the AI-assistance
 disclosure</a>. A Strandkip Robot Herding project; the Strandkip
 artwork is &copy; Joe Abley, all rights reserved.</p>
+<p><a href="${MTL}">MTL</a> (DNSSEC algorithm 19) is implemented under the
+free licence in <a href="${MTL_TERMS}">Verisign's published terms</a>.</p>
 </footer>
 </body>
 </html>
