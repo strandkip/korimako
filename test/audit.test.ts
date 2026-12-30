@@ -976,6 +976,33 @@ test("a zone with a DS and no DNSKEY RRset is bogus", async () => {
 	assert.equal((await none(2)).summary.validation, "indeterminate");
 });
 
+test("an SOA for one name server says nothing of another's zone", async () => {
+	/*
+	 * Both names are in test. itself, without RRSIGs. The SOA shows that
+	 * for ns1.nic.test., and is not had for ns2.nic.test.
+	 */
+	const w = await build();
+	for (const a of ["192.0.2.11", "198.51.100.12"])
+		w.servers[a].mangle = (b, name, type) => {
+			if (type === T.SOA && name === "ns2.nic.test.")
+				return empty(b, name, type, 2);
+			if (type !== T.A || !/^ns\d\.nic\./.test(name))
+				return b;
+			const m = decodeMessage(b);
+			return encodeResponse({ id: m.header.id, name, type },
+			    { aa: true, d: true, answer: m.answer.filter((x) =>
+			    x.type !== T.RRSIG).map((x) => ({ name: x.name,
+			    type: x.type, ttl: x.ttl,
+			    rdata: x.wire as Uint8Array })) });
+		};
+	const r = await runAudit(w.t, { name: "www.example.test",
+	    families: ["ipv4"] }, w.opts);
+	const about = r.findings.filter((f) => f.code === "do-ignored")
+	    .map((f) => f.message).join("\n");
+	assert.match(about, /ns1\.nic\.test\. A/);
+	assert.doesNotMatch(about, /ns2\.nic\.test\./);
+});
+
 test("an answer without its RRSIGs needs no SOA to be do-ignored", async () => {
 	const r = await audit(both((b, name, type) => {
 		if (name !== "www.example.test." || type !== T.A)
