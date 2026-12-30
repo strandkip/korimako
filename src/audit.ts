@@ -964,10 +964,14 @@ class Audit {
 	 * The highest cut between p and cut that the answers to a query for
 	 * cut's DS reveal: the DS, or the proof that there is none, comes
 	 * from the zone that delegates cut, which is not p if its signer or
-	 * its SOA lies in between.
+	 * its SOA lies in between. A DS from an unsigned zone has neither, so
+	 * then ask for the SOA of each name in between, as cutBetween does.
 	 */
-	above(p: Zone, cut: Name, recs: Rec[]): Name | null {
+	async above(p: Zone, cut: Name, recs: Rec[],
+	    ask: (n: Name, type: number) => Promise<Rec[]>):
+	    Promise<Name | null> {
 		let best: Name | null = null;
+		let told = false;
 		const consider = (n: Name) => {
 			if (isSubdomain(n, p.name) && !sameName(n, p.name) &&
 			    isSubdomain(cut, n) && !sameName(n, cut) &&
@@ -977,29 +981,43 @@ class Audit {
 		for (const r of recs)
 			for (const rr of [...r.msg?.answer ?? [],
 			    ...r.msg?.authority ?? []])
-				if (rr.type === T.SOA)
+				if (rr.type === T.SOA) {
+					told = true;
 					consider(ownerOf(rr));
-				else if (rr.type === T.RRSIG && rr.wire !== undefined) {
+				} else if (rr.type === T.RRSIG && rr.wire !== undefined) {
 					const s = parseRRSIG(rr.wire);
-					if (s !== null)
+					if (s !== null) {
+						told = true;
 						consider(s.signer);
+					}
 				}
-		return best;
+		if (told)
+			return best;
+		for (let n = p.name.length + 1; n < cut.length; n++) {
+			const name = cut.slice(cut.length - n);
+			for (const r of await ask(name, T.SOA))
+				if (r.msg?.answer.some((rr) => rr.type === T.SOA &&
+				    sameName(ownerOf(rr), name)))
+					return name;
+		}
+		return null;
 	}
 
 	/* A cut seen only in an answer: find its servers and DS. */
 	async hiddenChild(p: Zone, cut: Name, answers: Rec[]): Promise<Zone> {
 		/* The DS first, from the parent side: p may not be the parent. */
-		const ds: Rec[] = [];
-		if (p.viaResolver)
-			ds.push(await this.viaResolver(p, "parent", cut, T.DS));
-		else
+		const ask = async (qname: Name, qtype: number) => {
+			if (p.viaResolver)
+				return [await this.viaResolver(p, "parent", qname, qtype)];
+			const out: Rec[] = [];
 			await this.run(this.addresses(p).filter(({ a }) => a.reach ===
 			    "tcp").slice(0, 2).map(({ s, a }) => async () => {
-				ds.push(...await this.batch(p, s, a, [{ role: "parent",
-				    qname: cut, qtype: T.DS }]));
+				out.push(...await this.batch(p, s, a, [{ role: "parent",
+				    qname, qtype }]));
 			}));
-		const between = this.above(p, cut, ds);
+			return out;
+		};
+		const between = await this.above(p, cut, await ask(cut, T.DS), ask);
 		if (between !== null)
 			return this.hiddenChild(p, between, answers);
 		const c = this.zone(cut, p);

@@ -96,7 +96,8 @@ and written out, reported like the query budget. A finding is cut at
   `webcrypto_modern_algorithms`. Added 30 December 2026.
 - An answer from a resolver can hide several cuts at once. A zone found
   from its signer has the zone that signs its DS, or denies it, for a
-  parent, and that zone is walked first. Added 30 December 2026:
+  parent, and that zone is walked first; if nothing says which that is,
+  the SOA of each name in between is asked for. Added 30 December 2026:
   valid.alg18.dnstest.dev was said to be bogus, because its DS was
   checked with the keys of dnstest.dev, two cuts above.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript

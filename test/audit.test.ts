@@ -973,7 +973,7 @@ test("a cut that the resolver's answer skips is found from the DS", async () => 
 			...(k ? [[below, T.DS, 3600, await dsFor(below, k)]] : []),
 		] as ZoneSpec["records"]),
 	    ] });
-	const run = async (mid: string) => {
+	const run = async (mid: string, ds = mid === "a") => {
 		const chain = ["example.test.", `${mid}.example.test.`,
 		    `b.${mid}.example.test.`, `c.b.${mid}.example.test.`];
 		const signed = mid === "a";
@@ -982,7 +982,7 @@ test("a cut that the resolver's answer skips is found from the DS", async () => 
 			...(signed ? [[chain[1], T.DS, 3600, await dsFor(chain[1],
 			keys.other)]] as ZoneSpec["records"] : [])],
 		    moreServers: { [on]: [
-			await zone(chain[1], chain[2], signed ? keys.other :
+			await zone(chain[1], chain[2], ds ? keys.other :
 			undefined), await zone(chain[2], chain[3], keys.other),
 			await zone(chain[3])] } }, { name: chain[3] });
 		assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
@@ -994,6 +994,8 @@ test("a cut that the resolver's answer skips is found from the DS", async () => 
 	    JSON.stringify(r.findings, null, 1));
 	assert.deepEqual(codes(r).filter((c) => c !== "few-servers"), []);
 	assert.equal((await run("open")).summary.validation, "insecure");
+	/* An unsigned zone's DS has no signer to tell whose it is. */
+	assert.equal((await run("open", true)).summary.validation, "insecure");
 });
 
 /* nic.test., unsigned, as the test below says. */
