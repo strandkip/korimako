@@ -59,6 +59,35 @@ export const ALGORITHMS: { [n: number]: Policy } = {
 	254: { name: "PRIVATEOID", use: ["MAY","MAY"], implement: ["MAY","MAY"] },
 };
 
+/* Mnemonic and description, of those not for signing zones too. */
+export const ALGORITHM_NAMES: { [n: number]: [string, string] } = {
+	0: ["DELETE", "Delete DS"],
+	1: ["RSAMD5", "RSA/MD5 (DEPRECATED, see 5)"],
+	2: ["DH", "Diffie-Hellman"],
+	3: ["DSA", "DSA/SHA1"],
+	4: ["Reserved", "Reserved"],
+	5: ["RSASHA1", "RSA/SHA-1"],
+	6: ["DSA-NSEC3-SHA1", "DSA-NSEC3-SHA1"],
+	7: ["RSASHA1-NSEC3-SHA1", "RSASHA1-NSEC3-SHA1"],
+	8: ["RSASHA256", "RSA/SHA-256"],
+	9: ["Reserved", "Reserved"],
+	10: ["RSASHA512", "RSA/SHA-512"],
+	11: ["Reserved", "Reserved"],
+	12: ["ECC-GOST", "GOST R 34.10-2001 (DEPRECATED)"],
+	13: ["ECDSAP256SHA256", "ECDSA Curve P-256 with SHA-256"],
+	14: ["ECDSAP384SHA384", "ECDSA Curve P-384 with SHA-384"],
+	15: ["ED25519", "Ed25519"],
+	16: ["ED448", "Ed448"],
+	17: ["SM2SM3", "SM2 signing algorithm with SM3 hashing algorithm"],
+	18: ["MLDSA44", "ML-DSA-44"],
+	19: ["MTLMLDSA44", "MTL-ML-DSA-44"],
+	23: ["ECC-GOST12", "GOST R 34.10-2012"],
+	252: ["INDIRECT", "Reserved for Indirect Keys"],
+	253: ["PRIVATEDNS", "private algorithm"],
+	254: ["PRIVATEOID", "private algorithm OID"],
+	255: ["Reserved", "Reserved"],
+};
+
 /* Digest Algorithms, https://www.iana.org/assignments/ds-rr-types/ds-rr-types.xml */
 export const DIGESTS_UPDATED = "2026-01-13";
 export const DIGESTS: { [n: number]: Policy } = {

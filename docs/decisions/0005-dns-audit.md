@@ -102,6 +102,13 @@ and written out, reported like the query budget. A finding is cut at
   checked with the keys of dnstest.dev, two cuts above.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
+- Each audit's `policy` gives IANA's name and levels for every algorithm
+  and digest type it saw, so that whoever shows an audit needs no table
+  of their own, and one that is kept says what the registry said that day
+  (Joe, 30 December 2026).
+- An algorithm the registry lists but gives no levels, such as DH, or
+  does not list, is one no validator uses. A DS RRset with nothing else
+  leaves the zone unsigned (RFC 4035 section 5.2), as MUST NOT does.
 
 ## Denial proofs
 

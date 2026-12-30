@@ -33,8 +33,10 @@ import {
 	serialCompare, sigWindow, signedData, verifySig,
 } from "../src/dnssec.ts";
 import { base32hex, canonicalRdata, nameWire } from "../src/rdata.ts";
-import { ALGORITHMS, DIGESTS, TRUST_ANCHORS } from "../src/registry.ts";
-import { parseCSV, table } from "../tools/registry.ts";
+import {
+	ALGORITHMS, ALGORITHM_NAMES, DIGESTS, TRUST_ANCHORS,
+} from "../src/registry.ts";
+import { names, parseCSV, renderNames, table } from "../tools/registry.ts";
 import { parseName } from "../src/wire.ts";
 
 /*
@@ -181,6 +183,8 @@ test("the registry snapshot holds only RFC 9904 levels", () => {
 	/* RFC 9904 section 2.2: MUST is not allowed in the Use columns. */
 	for (const p of Object.values(ALGORITHMS))
 		assert.ok(!p.use.includes("MUST"));
+	for (const [n, p] of Object.entries(ALGORITHMS))
+		assert.equal(ALGORITHM_NAMES[Number(n)][0], p.name);
 	assert.equal(ALGORITHMS[13].use[0], "RECOMMENDED");
 	assert.equal(ALGORITHMS[5].use[0], "MUST NOT");
 	assert.equal(DIGESTS[2].use[0], "RECOMMENDED");
@@ -204,4 +208,11 @@ test("the generator reads headers that wrap inside their quotes", () => {
 	assert.deepEqual(table(csv, "Mnemonic", "Signing", "Signing"), [{
 	    number: 13, name: "ECDSAP256SHA256", use: ["MUST", "MUST"],
 	    implement: ["MUST", "MUST"] }]);
+	/* An entry with no levels, or no mnemonic, still has a name. */
+	const n = names(csv + '2,Diffie-Hellman,DH,N,Y,,,,,[RFC2539]\n' +
+	    '4,"Reser""ved",,,,,,,,[RFC6725]\n');
+	assert.deepEqual(n.map((x) => [x[0], x[1]]),
+	    [[13, "ECDSAP256SHA256"], [2, "DH"], [4, 'Reser"ved']]);
+	assert.match(renderNames(n), /\t2: \["DH", "Diffie-Hellman"\],\n/);
+	assert.match(renderNames(n), /\["Reser\\"ved", "Reser\\"ved"\]/);
 });
