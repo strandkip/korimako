@@ -43,7 +43,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
 - `src/audit.ts`: `dns_audit`, the delegation audit: the walk, the
   query budget, the findings and their text.
 - `src/dnssec.ts`: DNSSEC validation with WebCrypto, and NSEC and
-  NSEC3 proofs.
+  NSEC3 proofs. `src/mtl.ts`: the Merkle tree ladders of algorithm 19
+  (decision 0009), and `src/cshake.ts`, the hash under them.
 - `src/iana.ts`: fetching IANA's algorithm and digest registries and the
   root zone's trust anchors, daily, and keeping them (decision 0008).
   `src/cms.ts`: ICANN's signature on the trust anchors, and the ICANN CA
@@ -108,6 +109,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   the clock and message IDs it was recorded with. It checks TSIG against
   an implementation that is not ours; do not regenerate it with our own
   code on both sides.
+- `test/mtl.json` was made with pycryptodome's cSHAKE128 and none of our
+  code; do not regenerate it with ours. `test/ladders.ts` signs with ours.
 - New RDATA types get a fixture in `test/fixtures.json`. Those were made
   with dnspython 2.9.2 from zone file lines, which are kept in the `src`
   field. Where dig and dnspython differ, the test says which one we
@@ -122,6 +125,8 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   the tests under 22 and 24.
 - Workers' WebCrypto also refuses RSA exponents past 2^32, which Node.js
   takes. `src/dnssec.ts` checks signatures by such keys itself, on both.
+- An RRSIG by algorithm 19 cannot be checked alone: its ladder may be in
+  another RRSIG of the same response, so `verifySig()` is given those.
 - https://dnstest.dev has a zone for each algorithm, valid, invalid and
   expired. Audit them all after a change to validation.
 
