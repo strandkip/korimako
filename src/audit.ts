@@ -253,7 +253,8 @@ class Budget {
 const REFUSED_MS = 100;
 
 function refusedHere(error: string): boolean {
-	return /stream was cancelled|network connection lost/i.test(error);
+	return new RegExp("stream was cancelled|network connection lost|" +
+	    "cannot connect to the specified address", "i").test(error);
 }
 
 function shorten(s: string, max: number): string {
@@ -959,8 +960,48 @@ class Audit {
 		return c;
 	}
 
+	/*
+	 * The highest cut between p and cut that the answers to a query for
+	 * cut's DS reveal: the DS, or the proof that there is none, comes
+	 * from the zone that delegates cut, which is not p if its signer or
+	 * its SOA lies in between.
+	 */
+	above(p: Zone, cut: Name, recs: Rec[]): Name | null {
+		let best: Name | null = null;
+		const consider = (n: Name) => {
+			if (isSubdomain(n, p.name) && !sameName(n, p.name) &&
+			    isSubdomain(cut, n) && !sameName(n, cut) &&
+			    (best === null || n.length < best.length))
+				best = n;
+		};
+		for (const r of recs)
+			for (const rr of [...r.msg?.answer ?? [],
+			    ...r.msg?.authority ?? []])
+				if (rr.type === T.SOA)
+					consider(ownerOf(rr));
+				else if (rr.type === T.RRSIG && rr.wire !== undefined) {
+					const s = parseRRSIG(rr.wire);
+					if (s !== null)
+						consider(s.signer);
+				}
+		return best;
+	}
+
 	/* A cut seen only in an answer: find its servers and DS. */
 	async hiddenChild(p: Zone, cut: Name, answers: Rec[]): Promise<Zone> {
+		/* The DS first, from the parent side: p may not be the parent. */
+		const ds: Rec[] = [];
+		if (p.viaResolver)
+			ds.push(await this.viaResolver(p, "parent", cut, T.DS));
+		else
+			await this.run(this.addresses(p).filter(({ a }) => a.reach ===
+			    "tcp").slice(0, 2).map(({ s, a }) => async () => {
+				ds.push(...await this.batch(p, s, a, [{ role: "parent",
+				    qname: cut, qtype: T.DS }]));
+			}));
+		const between = this.above(p, cut, ds);
+		if (between !== null)
+			return this.hiddenChild(p, between, answers);
 		const c = this.zone(cut, p);
 		c.hidden = true;
 		const r0 = answers[0];
@@ -973,15 +1014,6 @@ class Audit {
 			    Addr;
 			[ns] = await this.batch(c, s, a, [{ role: "child", qname: cut,
 			    qtype: T.NS }]);
-		}
-		/* The DS, from the parent side. */
-		if (p.viaResolver)
-			await this.viaResolver(p, "parent", cut, T.DS);
-		else {
-			const tasks = this.addresses(p).filter(({ a }) => a.reach ===
-			    "tcp").slice(0, 2).map(({ s, a }) => () => this.batch(p, s,
-			    a, [{ role: "parent", qname: cut, qtype: T.DS }]));
-			await this.run(tasks);
 		}
 		for (const rr of ns.msg?.answer ?? [])
 			if (rr.type === T.NS && sameName(ownerOf(rr), c.name)) {
@@ -1743,11 +1775,13 @@ class Audit {
 				else if (early > 0)
 					this.find("sig-not-yet-valid", "error", z, `the ` +
 					    `RRSIGs over ${what} are not yet valid`, [r]);
-				else if (unsupported > 0 && bad === 0)
-					this.find("unsupported-by-tool", "notice", z, `the ` +
-					    `RRSIGs over ${what} use an algorithm this tool ` +
-					    `cannot check`, [r]);
-				else
+				else if (unsupported > 0 && bad === 0) {
+					/* Said once, of the zone, if it is indeterminate. */
+					if (z.state !== "indeterminate")
+						this.find("unsupported-by-tool", "notice", z,
+						    `the RRSIGs over ${what} use an algorithm ` +
+						    `this tool cannot check`, [r]);
+				} else
 					this.find("sig-invalid", "error", z, `no RRSIG over ` +
 					    `${what} verifies`, [r]);
 				continue;
@@ -1851,8 +1885,11 @@ class Audit {
 			 * A break in the chain is not the only fault a bogus zone
 			 * can have, so its signatures are checked too, against
 			 * the keys that it publishes. One with none is unsigned.
+			 * So are those of a zone that could not be judged, which
+			 * is signed all the same.
 			 */
-			const untrusted = z.state === "bogus" ? this.allKeys(z)
+			const untrusted = z.state === "bogus" ||
+			    z.state === "indeterminate" ? this.allKeys(z)
 			    .filter((k) => (k.flags & 0x0100) && k.protocol === 3) :
 			    undefined;
 			if (z.state !== "secure" && !untrusted?.length)
@@ -1998,8 +2035,12 @@ class Audit {
 			this.collectKeys(z);
 			return;
 		}
+		/*
+		 * Whether a DS matches a key, and whether that key has a
+		 * signature in date, needs no support for its algorithm.
+		 */
 		const checkable = usable.filter((d) =>
-		    digestSupported(d.digestType) && algorithmKnown(d.algorithm));
+		    digestSupported(d.digestType));
 		const owner = z.name;
 		const results: { r: Rec; ok: boolean; why: string;
 		    unchecked: boolean }[] = [];
@@ -2024,7 +2065,7 @@ class Audit {
 					if (await dsMatches(owner, d, k) && !seps.includes(k))
 						seps.push(k);
 			let ok = false, why = "no DNSKEY matches a DS";
-			let unchecked = false;
+			let unchecked = unsupported && checkable.length === 0;
 			for (const k of seps) {
 				if (k.protocol !== 3 || (k.flags & 0x0100) === 0) {
 					why = `key ${k.tag} is not a zone key`;

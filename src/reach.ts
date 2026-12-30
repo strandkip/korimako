@@ -76,7 +76,7 @@ const EF = new Set(ROOT_HINTS.filter((h) =>
 
 /*
  * What to add to the runtime's message when connect() to host and port
- * fails before the connection is open. The runtime says only "Stream was
+ * fails before the connection is open. The runtime says "Stream was
  * cancelled" or "Network connection lost", which do not tell a refused
  * connection from an address a Worker may not reach, so the address
  * decides.
@@ -108,7 +108,8 @@ export class NetError extends Error {
 }
 
 /* How the runtime says that a TLS connection could not be made. */
-const REFUSED = /stream was cancelled|network connection lost|refused/i;
+const REFUSED = new RegExp("stream was cancelled|network connection lost|" +
+    "refused|cannot connect to the specified address", "i");
 
 function errorText(e: unknown): string {
 	/* "Stream was cancelled." already ends in a full stop. */

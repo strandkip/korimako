@@ -26,12 +26,13 @@
  */
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
-	KeyCache, dsDigest, nsec3Hash, parseDNSKEY, parseRRSIG, rsaBits,
+	KeyCache, dsDigest, lowerName, nsec3Hash, parseDNSKEY, parseRRSIG, rsaBits,
 	serialCompare, sigWindow, signedData, verifySig,
 } from "../src/dnssec.ts";
-import { base32hex, canonicalRdata } from "../src/rdata.ts";
+import { base32hex, canonicalRdata, nameWire } from "../src/rdata.ts";
 import { ALGORITHMS, DIGESTS, TRUST_ANCHORS } from "../src/registry.ts";
 import { parseCSV, table } from "../tools/registry.ts";
 import { parseName } from "../src/wire.ts";
@@ -87,6 +88,38 @@ test("the root DNSKEY RRset verifies with KSK-2024 and nothing else", async () =
 	assert.equal(await verifySig(cache, parseDNSKEY(keys[1])!, sig,
 	    signedData(sig, [], 48, 1, bad)), "invalid");
 	assert.equal(rsaBits(parseDNSKEY(keys[1])!.key), 2048);
+});
+
+test("an ML-DSA-44 signature from the live DNS verifies", async (t) => {
+	const f = JSON.parse(readFileSync(new URL("mldsa44.json",
+	    import.meta.url), "utf8")) as { dnskey: string[]; rrsig: string };
+	const keys = f.dnskey.map((l) => {
+		const [fl, p, a, k] = l.split(" ");
+		return Uint8Array.from([+fl >> 8, +fl & 255, +p, +a, ...b64(k)]);
+	});
+	const owner = lowerName(parseName("valid.alg18.dnstest.dev."));
+	const secs = (s: string) => sigTime(s) + +s.slice(10, 12) * 60 +
+	    +s.slice(12, 14);
+	const [, alg, labels, ttl, exp, inc, tag, , signature] =
+	    f.rrsig.split(" ");
+	const sig = parseRRSIG(Uint8Array.from([0, 48, +alg, +labels,
+	    ...u32(+ttl), ...u32(secs(exp)), ...u32(secs(inc)), +tag >> 8,
+	    +tag & 255, ...nameWire(owner, true), ...b64(signature)]))!;
+	const k = parseDNSKEY(keys[0])!;
+	assert.equal(k.tag, 23176);
+	const cache = new KeyCache();
+	const data = signedData(sig, owner, 48, 1, keys);
+	/* A key of the wrong length is refused before WebCrypto sees it. */
+	assert.equal(await verifySig(cache, { ...k, key: k.key.subarray(1) },
+	    sig, data), "invalid");
+	const v = await verifySig(cache, k, sig, data);
+	if (v === "unsupported") {
+		t.skip("no ML-DSA in this Node.js");
+		return;
+	}
+	assert.equal(v, "valid");
+	data[data.length - 1] ^= 1;
+	assert.equal(await verifySig(cache, k, sig, data), "invalid");
 });
 
 test("the trust anchor snapshot matches the root KSKs", async () => {

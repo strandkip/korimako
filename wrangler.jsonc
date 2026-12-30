@@ -4,6 +4,8 @@
 	"name": "korimako",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-11-01",
+	// ML-DSA-44, for DNSSEC algorithm 18, in src/dnssec.ts.
+	"compatibility_flags": ["webcrypto_modern_algorithms"],
 	"workers_dev": true,
 	"preview_urls": false,
 	"send_metrics": false,
