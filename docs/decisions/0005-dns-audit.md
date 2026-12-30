@@ -61,6 +61,12 @@ and written out, reported like the query budget. A finding is cut at
   its original TTL. One that has expired is an error. The quarter keeps
   short-lived signatures, such as Cloudflare's, from being warned about
   all the time.
+- A bogus zone's signatures are checked against the keys it publishes,
+  so that mending the first break does not uncover a second. They are
+  reported on, and never count as valid. An expired signature beside one
+  that holds is a warning. Added 30 December 2026: dnssec-failed.org had
+  an expired signature by its KSK, and the audit said only that its DS
+  matched no key.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
 
