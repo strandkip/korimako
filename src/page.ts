@@ -43,6 +43,8 @@ export const SERVERS: { name: string; host: string; about: string }[] = [
 	    about: "DNS for agents: queries like dig, and delegation audits" },
 	{ name: "whēkau", host: "whekau.mcp.strandkip.nl",
 	    about: "the IETF and IANA, for agents" },
+	{ name: "tīeke", host: "tieke.mcp.strandkip.nl",
+	    about: "DNS mailing lists, for agents" },
 ];
 
 function serversText(self: string): string {
