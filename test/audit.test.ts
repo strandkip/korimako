@@ -883,6 +883,25 @@ test("what the runtime can check is asked of the runtime", async () => {
 	} finally {
 		crypto.subtle.importKey = imp;
 	}
+	/* As in production, where there is no Ed448 and the rest works. */
+	const other = await dsFor("example.test.", await genKey(16));
+	const lost = () => audit({ exampleKeys: [keys.example],
+	    exampleDS: [other] });
+	assert.equal((await lost()).summary.validation, "bogus");
+	crypto.subtle.importKey = ((f: "raw", k: ArrayBuffer,
+	    a: { name: string }, ...rest: [boolean, "verify"[]]) =>
+	    a.name === "Ed448" ? Promise.reject(new DOMException("no",
+	    "NotSupportedError")) : imp.call(crypto.subtle, f, k, a, ...rest)
+	) as typeof imp;
+	try {
+		assert.equal(await new KeyCache().supports(16), false);
+		assert.equal(await new KeyCache().supports(15), true);
+		const r = await lost();
+		assert.equal(r.summary.validation, "indeterminate");
+		assert.ok(codes(r).includes("ds-no-key"));
+	} finally {
+		crypto.subtle.importKey = imp;
+	}
 });
 
 test("a DS digest the tool cannot compute is no error", async () => {
