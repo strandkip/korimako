@@ -67,14 +67,23 @@ and written out, reported like the query budget. A finding is cut at
   that holds is a warning. Added 30 December 2026: dnssec-failed.org had
   an expired signature by its KSK, and the audit said only that its DS
   matched no key.
+- A zone with a DS whose servers answer that it has no DNSKEY RRset is
+  bogus, since only proof that there is no DS makes a zone unsigned
+  (RFC 4035 section 5.2). If they fail to answer, it is indeterminate.
+  Added 30 December 2026: servfail.sidnlabs.nl was indeterminate.
+- A name server's address without an RRSIG is an error only if the SOA
+  given for the name shows that it is in the signed zone. If no SOA query
+  for it was answered, nothing is said. Added 30 December 2026: nz. had
+  14 false errors, for names in dns.net.nz., which is unsigned.
 - Each zone lists its RRSIGs, so that a program can draw the chain of
   trust from the JSON. Those with the same owner, type, key tag,
   algorithm, dates and result are one entry, however many servers sent
-  them and even if their octets differ: a zone signed as it is asked can
-  have a new signature in every answer. So two keys that share a tag and
-  an algorithm, and sign with the same dates, are not told apart. At
-  most 200 are listed for a zone, and `more_signatures` says when there
-  were others. Added 30 December 2026.
+  them and even if their octets differ: a zone signed as it is asked
+  can have a new signature in every answer. So two keys in one zone
+  that share a tag and an algorithm, and sign with the same dates, are
+  not told apart. At most 200 are listed for a zone, and
+  `more_signatures` says when there were others. Added 30 December
+  2026.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
 
