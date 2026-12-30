@@ -337,6 +337,12 @@ test("each zone lists its signatures and what became of them", async () => {
 	assert.equal(sigs(compact(r), 2).length, sigs(r, 2).length);
 });
 
+test("a signed zone with no DS lists no signatures", async () => {
+	const r = await audit({ exampleDS: [] });
+	assert.equal(r.summary.validation, "insecure");
+	assert.deepEqual(sigs(r, 2), []);
+});
+
 test("a signature by a key the zone does not publish is no-key", async () => {
 	const r = await audit({ exampleDS: [await dsFor("example.test.",
 	    keys.other)], example: { signWith: [keys.other] } });
@@ -407,6 +413,7 @@ test("an unsigned child with an NSEC proof is insecure, and fine", async () => {
 	const r = await audit({ exampleKeys: null });
 	assert.deepEqual(codes(r), [], JSON.stringify(r.findings, null, 1));
 	assert.equal(r.summary.validation, "insecure");
+	assert.deepEqual(sigs(r, 2), []);
 });
 
 test("an unsigned child with an NSEC3 proof is insecure, and fine", async () => {
@@ -807,6 +814,7 @@ test("Ed448 without WebCrypto support, as in Workers, is no error", async () => 
 		assert.ok(r.findings.some((f) => f.code ===
 		    "unsupported-by-tool"));
 		assert.equal(r.summary.validation, "indeterminate");
+		assert.deepEqual(sigs(r, 2), []);
 	} finally {
 		crypto.subtle.importKey = imp;
 	}

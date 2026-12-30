@@ -1812,7 +1812,12 @@ class Audit {
 		}
 	}
 
-	/* Add an RRSIG to z's list; the same one from several servers is one. */
+	/*
+	 * Add an RRSIG to z's list. Those alike in all that is listed are one
+	 * entry, whatever their octets: a zone signed as it is asked has a
+	 * new ECDSA signature in every answer. One that holds over what one
+	 * server sent and not over what another did is two, by its result.
+	 */
 	noteSig(z: Zone, r: Rec, s: Set_, sig: RRSIG, result: SigResult): void {
 		const owner = nameText(s.owner), type = typeName(s.type);
 		const k = [owner, type, sig.keyTag, sig.algorithm, sig.inception,
