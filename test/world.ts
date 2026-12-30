@@ -27,6 +27,7 @@
  * made to misbehave.
  */
 
+import { condensed, signLadder } from "./ladders.ts";
 import { addrBytes } from "../src/reach.ts";
 import { nsec3Hash } from "../src/dnssec.ts";
 import { base32hex, keyTag, nameWire } from "../src/rdata.ts";
@@ -105,7 +106,7 @@ export async function genKey(alg: number, flags = 257): Promise<Key> {
 		priv = k.privateKey;
 		pub = new Uint8Array(await crypto.subtle.exportKey("raw",
 		    k.publicKey) as ArrayBuffer);
-	} else if (alg === 18) {
+	} else if (alg === 18 || alg === 19) {
 		const k = await crypto.subtle.generateKey({ name: "ML-DSA-44" },
 		    true, ["sign", "verify"]) as CryptoKeyPair;
 		priv = k.privateKey;
@@ -170,9 +171,10 @@ function cmpNames(a: string, b: string): number {
 const under = (n: string, z: string) => z === "." || n === z ||
     n.endsWith("." + z);
 
-export async function sign(k: Key, owner: string, type: number,
-    rrs: RR[], signer: string, inception: number, expiration: number):
-    Promise<RR> {
+/* An RRSIG's RDATA up to its signature, and what the signature is over. */
+function toSign(k: Key, owner: string, type: number, rrs: RR[],
+    signer: string, inception: number, expiration: number):
+    { head: number[]; data: Uint8Array } {
 	const ttl = rrs[0].ttl;
 	const nl = labels(owner).length -
 	    (owner.startsWith("*.") ? 1 : 0);
@@ -183,10 +185,18 @@ export async function sign(k: Key, owner: string, type: number,
 	for (const r of sorted)
 		data.push(...nameWire(labels(owner), true), ...u16(type), 0, 1,
 		    ...u32(ttl), ...u16(r.length), ...r);
+	return { head, data: Uint8Array.from(data) };
+}
+
+export async function sign(k: Key, owner: string, type: number,
+    rrs: RR[], signer: string, inception: number, expiration: number):
+    Promise<RR> {
+	const { head, data } = toSign(k, owner, type, rrs, signer, inception,
+	    expiration);
 	const sig = new Uint8Array(await crypto.subtle.sign(signParams(
 	    k.signAs ?? k.alg),
-	    k.priv, Uint8Array.from(data)));
-	return { name: owner, type: T.RRSIG, ttl,
+	    k.priv, data));
+	return { name: owner, type: T.RRSIG, ttl: rrs[0].ttl,
 	    rdata: Uint8Array.from([...head, ...sig]) };
 }
 
@@ -199,6 +209,11 @@ export interface ZoneSpec {
 	expiration?: number;
 	/* Sign with this key list instead, to break things. */
 	signWith?: Key[];
+	/*
+	 * Which of the RRSIGs by algorithm 19 in a response keep their
+	 * ladders: all, the first alone, the last alone, or none.
+	 */
+	ladders?: "all" | "first" | "last" | "none";
 }
 
 export class Zone {
@@ -211,8 +226,10 @@ export class Zone {
 	    null = null;
 	signed = false;
 	readonly keys: Key[];
+	readonly ladders: ZoneSpec["ladders"];
 
 	constructor(spec: ZoneSpec) {
+		this.ladders = spec.ladders ?? "all";
 		this.apex = lname(spec.apex);
 		this.keys = spec.keys ?? [];
 		for (const [n, type, ttl, rdata] of spec.records)
@@ -298,6 +315,9 @@ export class Zone {
 		}
 		const ksk = this.keys.filter((k) => k.flags & 1);
 		const zsk = this.keys.filter((k) => !(k.flags & 1));
+		/* What each key of algorithm 19 signs, all at once. */
+		const batches = new Map<Key, { k: string; n: string; ttl: number;
+		    head: number[]; data: Uint8Array }[]>();
 		for (const [k, rrs] of this.rrsets) {
 			const [n, t] = [k.slice(0, k.lastIndexOf("/")),
 			    Number(k.slice(k.lastIndexOf("/") + 1))];
@@ -306,8 +326,19 @@ export class Zone {
 			const by = spec.signWith ?? (t === T.DNSKEY ? (ksk.length ?
 			    ksk : this.keys) : zsk.length ? zsk : this.keys);
 			for (const key of by)
-				this.sigs.set(k, [...(this.sigs.get(k) ?? []),
-				    await sign(key, n, t, rrs, this.apex, inc, exp)]);
+				if (key.alg === 19 && key.signAs === undefined)
+					batches.set(key, [...(batches.get(key) ?? []),
+					    { k, n, ttl: rrs[0].ttl, ...toSign(key, n, t, rrs,
+					    this.apex, inc, exp) }]);
+				else
+					this.sigs.set(k, [...(this.sigs.get(k) ?? []),
+					    await sign(key, n, t, rrs, this.apex, inc, exp)]);
+		}
+		for (const [key, all] of batches) {
+			const sigs = await signLadder(all.map((x) => x.data), key.priv);
+			all.forEach(({ k, n, ttl, head }, i) => this.sigs.set(k,
+			    [...(this.sigs.get(k) ?? []), { name: n, type: T.RRSIG, ttl,
+			    rdata: Uint8Array.from([...head, ...sigs[i]]) }]));
 		}
 		return this;
 	}
@@ -397,6 +428,23 @@ export function encodeResponse(q: { id: number; name: string;
 	return Uint8Array.from(out);
 }
 
+/* Take the ladders out of a response's RRSIGs, but for those to keep. */
+function thin(rrs: RR[], keep: ZoneSpec["ladders"]): RR[] {
+	const full = rrs.filter((r) => r.type === T.RRSIG && r.rdata[2] === 19);
+	const kept = keep === "first" ? full[0] : keep === "last" ?
+	    full[full.length - 1] : undefined;
+	return keep === "all" ? rrs : rrs.map((r) => {
+		if (!full.includes(r) || r === kept)
+			return r;
+		const at = 18 + nameWire(labels(decodeName(r.rdata.subarray(18))),
+		    true).length;
+		return { ...r, rdata: Uint8Array.from([...r.rdata.subarray(0, at),
+		    ...condensed(r.rdata.subarray(at))]) };
+	});
+}
+
+const encodeFull = encodeResponse;
+
 /* Answer like an authoritative server for the zones it holds. */
 export async function authoritative(zones: Zone[], q: { id: number;
     name: string; type: number; d: boolean }, nsid?: string):
@@ -407,8 +455,14 @@ export async function authoritative(zones: Zone[], q: { id: number;
 	    x.apex === n && x.apex !== "."))
 	    .sort((a, b) => b.apex.length - a.apex.length)[0];
 	if (z === undefined)
-		return encodeResponse(q, { rcode: 5, d: q.d, nsid });
+		return encodeFull(q, { rcode: 5, d: q.d, nsid });
 	const d = q.d;
+	const encodeResponse: typeof encodeFull = (q, o) => {
+		const an = o.answer ?? [];
+		const all = thin([...an, ...(o.authority ?? [])], z.ladders);
+		return encodeFull(q, { ...o, answer: all.slice(0, an.length),
+		    authority: all.slice(an.length) });
+	};
 	const cut = [...z.cuts].filter((c) => under(n, c))
 	    .sort((a, b) => b.length - a.length)[0];
 	if (cut !== undefined && !(n === cut && q.type === T.DS)) {

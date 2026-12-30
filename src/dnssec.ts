@@ -29,6 +29,8 @@
  * wire.ts; nothing here touches the network.
  */
 
+import { Ladders, type Ladder, parseMTL, pathFits, rungHash, rungOf } from
+    "./mtl.ts";
 import { base32hex, keyTag, nameWire } from "./rdata.ts";
 import { type Record, hex } from "./wire.ts";
 
@@ -212,6 +214,7 @@ interface Algo {
 	rsa?: boolean;
 	ec?: number;		/* the length of each coordinate */
 	public?: number;	/* the length of a key imported as raw-public */
+	mtl?: boolean;		/* signs ladders, not RRsets: see mtl.ts */
 }
 
 const ALGOS: { [a: number]: Algo } = {
@@ -232,6 +235,9 @@ const ALGOS: { [a: number]: Algo } = {
 	/* draft-westerbaan-dnssec-mldsa: pure ML-DSA, with no context. */
 	18: { imp: { name: "ML-DSA-44" }, ver: { name: "ML-DSA-44" },
 	    public: 1312 },
+	/* draft-kaizer-dnsop-ml-dsa-mtl-dnssec: the same keys, for ladders. */
+	19: { imp: { name: "ML-DSA-44" }, ver: { name: "ML-DSA-44" },
+	    public: 1312, mtl: true },
 };
 
 function b64url(b: Uint8Array): string {
@@ -339,8 +345,39 @@ async function rsaVerify(k: RSAKey, signature: Uint8Array,
 	return m === BigInt(`0x0001${"ff".repeat(pad)}00${info}`);
 }
 
+/*
+ * What one audit may hash by our own cSHAKE128, in octets: about a second
+ * and a half of a Worker's ten. A zone that uses algorithm 19 needs a
+ * few KB of it for each response, but one could be built to need hundreds
+ * of MB. After that, signatures by it are not checked.
+ */
+export const MAX_HASHED = 32 << 20;
+
 export class KeyCache {
 	private keys = new Map<string, Promise<Imported>>();
+	/* Whether each ladder's signature holds, by the key it was tried with. */
+	private ladders = new WeakMap<Ladder, Map<CryptoKey,
+	    Promise<boolean>>>();
+	private hashed = 0;
+
+	/* Whether there is still leave to hash this many octets. */
+	mayHash(octets: number): boolean {
+		this.hashed += octets;
+		return this.hashed <= MAX_HASHED;
+	}
+
+	ladderHolds(l: Ladder, k: CryptoKey): Promise<boolean> {
+		let byKey = this.ladders.get(l);
+		if (byKey === undefined)
+			this.ladders.set(l, byKey = new Map());
+		let p = byKey.get(k);
+		if (p === undefined) {
+			p = subtle.verify({ name: "ML-DSA-44" }, k,
+			    toBuf(l.signature), toBuf(l.signed)).catch(() => false);
+			byKey.set(k, p);
+		}
+		return p;
+	}
 
 	get(k: DNSKEY): Promise<Imported> {
 		const id = `${k.algorithm}/${b64url(k.key)}`;
@@ -438,8 +475,46 @@ export function signedData(sig: RRSIG, owner: Name, type: number,
 	return concat(parts);
 }
 
+/*
+ * MTL-ML-DSA-44: the RRset hashes to a rung of a ladder that the key has
+ * signed. The hashes are checked first, as the draft's appendix C has it.
+ */
+async function mtlVerify(cache: KeyCache, k: CryptoKey,
+    signature: Uint8Array, data: Uint8Array, ladders: Ladders):
+    Promise<Verdict> {
+	const s = parseMTL(signature);
+	if (s === null || !pathFits(s.path))
+		return "invalid";
+	const { path } = s;
+	/* A full signature has to hold by its own ladder. */
+	const from = s.ladder !== null ? [s.ladder] : ladders.with(path);
+	if (from.length === 0)
+		return ladders.whole ? "invalid" : "unsupported";
+	/* cSHAKE128 absorbs 168 octets at a time: two such for each step. */
+	if (!cache.mayHash(data.length + 336 * (1 + path.siblings.length)))
+		return "unsupported";
+	const h = rungHash(path, data);
+	for (const l of from) {
+		const rung = rungOf(l, path);
+		if (rung !== undefined && cmpBytes(rung, h) === 0 &&
+		    await cache.ladderHolds(l, k))
+			return "valid";
+	}
+	return "invalid";
+}
+
+/* The ladders in a response's RRSIGs, of whichever RRset. */
+export function laddersIn(records: Record[], whole = true): Ladders {
+	return new Ladders(() => records.filter((r) => r.type === 46)
+	    .map((r) => r.wire === undefined ? null : parseRRSIG(r.wire))
+	    .filter((s) => s !== null && ALGOS[s.algorithm]?.mtl === true)
+	    .map((s) => (s as RRSIG).signature), whole);
+}
+
+/* ladders are those of the response that sig came in, for algorithm 19. */
 export async function verifySig(cache: KeyCache, key: DNSKEY,
-    sig: RRSIG, data: Uint8Array): Promise<Verdict> {
+    sig: RRSIG, data: Uint8Array, ladders = new Ladders(() => [])):
+    Promise<Verdict> {
 	const a = ALGOS[sig.algorithm];
 	if (a === undefined || key.algorithm !== sig.algorithm)
 		return "unsupported";
@@ -451,6 +526,8 @@ export async function verifySig(cache: KeyCache, key: DNSKEY,
 	if ("n" in k)
 		return await rsaVerify(k, sig.signature, data) ? "valid" :
 		    "invalid";
+	if (a.mtl)
+		return await mtlVerify(cache, k, sig.signature, data, ladders);
 	try {
 		return await subtle.verify(a.ver, k, toBuf(sig.signature),
 		    toBuf(data)) ? "valid" : "invalid";

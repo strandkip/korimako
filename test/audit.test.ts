@@ -829,8 +829,8 @@ test("Ed448 without WebCrypto support, as in Workers, is no error", async () => 
 async function strange(): Promise<Key> {
 	const k = await genKey(13);
 	const rdata = Uint8Array.from(k.rdata);
-	rdata[3] = 19;
-	return { ...k, alg: 19, signAs: 13, rdata, tag: keyTag(rdata) };
+	rdata[3] = 23;
+	return { ...k, alg: 23, signAs: 13, rdata, tag: keyTag(rdata) };
 }
 
 test("an algorithm the tool does not know leaves a zone unjudged", async () => {
@@ -873,7 +873,7 @@ test("what the runtime can check is asked of the runtime", async () => {
 	const c = new KeyCache();
 	for (const a of [5, 7, 8, 10, 13, 14, 15, 16])
 		assert.equal(await c.supports(a), true, `${a}`);
-	for (const a of [1, 12, 17, 19, 23, 253])
+	for (const a of [1, 12, 17, 23, 253])
 		assert.equal(await c.supports(a), false, `${a}`);
 	const imp = crypto.subtle.importKey;
 	crypto.subtle.importKey = () => Promise.reject(new DOMException("no",
@@ -994,6 +994,48 @@ test("ML-DSA-44 validates where WebCrypto has it", { skip: !mldsa &&
 	const bad = await audit({ exampleKeys: [k], example: {
 	    signWith: [{ ...await genKey(18), tag: k.tag }] } });
 	assert.equal(bad.summary.validation, "bogus");
+});
+
+test("MTL-ML-DSA-44, with its ladders shared in every way", { skip: !mldsa &&
+    "no ML-DSA in this Node.js" }, async () => {
+	const k = await genKey(19), z = await genKey(19, 256);
+	const run = (example: Partial<ZoneSpec>, extra: Opts = {}) =>
+	    audit({ exampleKeys: [k, z], ...extra, example });
+	for (const ladders of ["all", "first", "last"] as const) {
+		const r = await run({ ladders });
+		assert.equal(r.summary.validation, "secure", ladders);
+		assert.deepEqual(codes(r), ["algorithm-validation-optional"],
+		    JSON.stringify(r.findings, null, 1));
+		assert.ok(sigs(r, 2).every((s) => s.result === "valid"));
+		/* A denial has several RRSIGs, which one ladder can serve. */
+		const no = await audit({ exampleKeys: [k, z], example:
+		    { ladders } }, { name: "no.example.test." });
+		assert.equal(no.summary.validation, "secure", ladders);
+	}
+	/* A server must send the ladder, and only other keys have signed. */
+	assert.equal((await run({ ladders: "none" })).summary.validation,
+	    "bogus");
+	const alter = { mangle: (r: Uint8Array) => {
+		const at = r.findIndex((_, i) => [198, 51, 100, 80].every((b, j) =>
+		    r[i + j] === b));
+		if (at >= 0)
+			r[at + 3]++;
+		return r;
+	} };
+	assert.equal((await run({}, { exampleServers: { "192.0.2.21": alter,
+	    "198.51.100.22": alter } })).summary.validation, "bogus");
+	/* But a resolver may have parted it from the RRSIG since. */
+	const cancel = { "192.0.2.21": { cancel: true },
+	    "198.51.100.22": { cancel: true } };
+	for (const [ladders, state] of [["first", "secure"],
+	    ["none", "indeterminate"]] as const) {
+		const r = await run({ ladders }, { exampleServers: cancel });
+		assert.equal((r.zones[2] as { via_resolver?: boolean })
+		    .via_resolver, true);
+		assert.equal(r.summary.validation, state);
+	}
+	assert.equal((await run({ signWith: [{ ...await genKey(19),
+	    tag: k.tag }] })).summary.validation, "bogus");
 });
 
 test("a SHA-1 DS draws the registry's MUST NOT for delegation", async () => {
@@ -1462,8 +1504,11 @@ test("the answer is given in one line", async () => {
 test("arguments are checked", async () => {
 	const w = await build();
 	await assert.rejects(runAudit(w.t, {}, w.opts), /name is required/);
-	await assert.rejects(runAudit(w.t, { name: "x.", type: "AXFR" },
-	    w.opts), /cannot be audited/);
+	for (const type of ["AXFR", "ANY", "OPT", "RRSIG", "TYPE0", "TYPE128"])
+		await assert.rejects(runAudit(w.t, { name: "x.", type }, w.opts),
+		    /cannot be audited/, type);
+	for (const type of ["TYPE127", "URI", "NSEC"])
+		assert.ok(await runAudit(w.t, { name: "test.", type }, w.opts));
 	await assert.rejects(runAudit(w.t, { name: "x.", max_queries: 5000 },
 	    w.opts), /at most 1000/);
 	await assert.rejects(runAudit(w.t, { name: "x.", families: ["ipv5"] },

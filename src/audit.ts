@@ -43,9 +43,10 @@ import {
 	dsMatches, isSubdomain, lowerName, ownerOf, parseDNSKEY, parseDS,
 	parseNSEC, parseNSEC3, parseRRSIG, proveNSEC, proveNSEC3,
 	proveWildcard, rsaBits, sameName, serialCompare, sigWindow,
-	signedData, signedLabels, verifySig,
+	laddersIn, signedData, signedLabels, verifySig,
 } from "./dnssec.ts";
 import { RESOLVERS, type Transport, isIPv6 } from "./query.ts";
+import type { Ladders } from "./mtl.ts";
 import { COMPILED, type Registries, inForce } from "./iana.ts";
 import {
 	type Policy, ROOT_HINTS, ROOT_HINTS_VERSION, type TrustAnchor,
@@ -86,7 +87,7 @@ export const LIMITS = {
 
 const T = {
 	A: 1, NS: 2, CNAME: 5, SOA: 6, DNAME: 39, AAAA: 28, DS: 43,
-	RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, NSEC3PARAM: 51,
+	OPT: 41, RRSIG: 46, NSEC: 47, DNSKEY: 48, NSEC3: 50, NSEC3PARAM: 51,
 	CDS: 59, CDNSKEY: 60, ANY: 255,
 };
 
@@ -1713,6 +1714,7 @@ class Audit {
 		}
 		const deeper = this.zones.filter((x) => x.parent === z);
 		const sets = rrsets([...m.answer, ...m.authority]);
+		const ladders = this.laddersOf(z, m);
 		for (const s of sets) {
 			if (!isSubdomain(s.owner, z.name))
 				continue;
@@ -1772,7 +1774,7 @@ class Audit {
 				for (const k of keys) {
 					if (this.checkedEnough(z, r))
 						break;
-					v = await verifySig(this.cache, k, sig, data);
+					v = await verifySig(this.cache, k, sig, data, ladders);
 					if (v !== "invalid")
 						break;
 					z.failedChecks++;
@@ -1886,6 +1888,15 @@ class Audit {
 			    recs: new Set([r]) });
 		else
 			z.moreSignatures = true;
+	}
+
+	/*
+	 * The signed ladders that a response's RRSIGs by algorithm 19 may
+	 * share, wherever in it they are.
+	 */
+	laddersOf(z: Zone, m: Message): Ladders {
+		return laddersIn([...m.answer, ...m.authority, ...m.additional],
+		    !z.viaResolver);
 	}
 
 	/* Whether too many checks of z's signatures have failed to make more. */
@@ -2098,6 +2109,7 @@ class Audit {
 			}
 			const keys = set.rrs.map((x) => parseDNSKEY(x.wire as
 			    Uint8Array)).filter((k): k is DNSKEY => k !== null);
+			const ladders = this.laddersOf(z, m);
 			const seps: DNSKEY[] = [];
 			for (const k of keys)
 				for (const d of checkable)
@@ -2130,7 +2142,8 @@ class Audit {
 					}
 					const v = await verifySig(this.cache, k, sig,
 					    signedData(sig, owner, T.DNSKEY, 1,
-					    set.rrs.map((x) => x.wire as Uint8Array)));
+					    set.rrs.map((x) => x.wire as Uint8Array)),
+					    ladders);
 					if (v === "valid")
 						ok = true;
 					else if (v === "unsupported")
@@ -2861,7 +2874,12 @@ export function auditArgs(args: AuditArgs,
 	const qtype = typeNumber(typeArg);
 	if (qtype === undefined)
 		throw new DnsInputError(`unknown type ${typeArg}`);
-	if ([251, 252, 255, 41].includes(qtype))
+	/*
+	 * Not a type that a zone holds (RFC 6895 section 3.1), nor RRSIG, which
+	 * nothing signs, so that there would be nothing to validate.
+	 */
+	if (qtype === 0 || qtype === T.OPT || qtype === T.RRSIG ||
+	    qtype >= 128 && qtype <= 255)
 		throw new DnsInputError(`${typeArg} cannot be audited`);
 	if (args.thorough !== undefined && typeof args.thorough !== "boolean")
 		throw new DnsInputError("thorough must be true or false");

@@ -101,6 +101,8 @@ and written out, reported like the query budget. A finding is cut at
   registry cites says (draft-westerbaan-dnssec-mldsa-03): pure ML-DSA
   with an empty context. Workers has it behind the compatibility flag
   `webcrypto_modern_algorithms`. Added 30 December 2026.
+- Algorithm 19, the same with Merkle tree ladders, is in
+  [decision 0009](0009-merkle-tree-ladders.md).
 - An RSA key whose exponent is not 3 or 65537 is checked by our own code,
   with BigInt, since Workers' WebCrypto refuses any exponent past 2^32.
   One of more than 64 bits, or a modulus of more than 4096, is an
