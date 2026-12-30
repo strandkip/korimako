@@ -114,6 +114,11 @@ right to the RFC, and follow BIND's dig where the RFCs leave room.
   has it, so the tests pass where production cannot check. An
   algorithm the runtime cannot check makes a zone indeterminate with a
   notice, never an error; the tests stub Ed448 out to hold it to that.
+  ML-DSA-44 is the other way about: Workers has it, with the flag
+  `webcrypto_modern_algorithms`, and Node.js from version 24, so CI runs
+  the tests under 22 and 24.
+- https://dnstest.dev has a zone for each algorithm, valid, invalid and
+  expired. Audit them all after a change to validation.
 
 - `dns_audit` takes its algorithm and digest policy from the IANA
   registries alone (decision 0005). Where they fall short of an RFC,

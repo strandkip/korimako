@@ -82,6 +82,8 @@ export interface Key {
 	priv: CryptoKey;
 	rdata: Uint8Array;
 	tag: number;
+	/* Sign as this algorithm instead, for one that nothing can check. */
+	signAs?: number;
 }
 
 const b64u = (s: string) => Uint8Array.from(atob(s.replace(/-/g, "+")
@@ -103,6 +105,12 @@ export async function genKey(alg: number, flags = 257): Promise<Key> {
 		priv = k.privateKey;
 		pub = new Uint8Array(await crypto.subtle.exportKey("raw",
 		    k.publicKey) as ArrayBuffer);
+	} else if (alg === 18) {
+		const k = await crypto.subtle.generateKey({ name: "ML-DSA-44" },
+		    true, ["sign", "verify"]) as CryptoKeyPair;
+		priv = k.privateKey;
+		pub = new Uint8Array(await crypto.subtle.exportKey("raw-public" as
+		    "raw", k.publicKey) as ArrayBuffer);
 	} else {
 		const hash = alg === 5 || alg === 7 ? "SHA-1" : alg === 10 ?
 		    "SHA-512" : "SHA-256";
@@ -127,6 +135,8 @@ function signParams(alg: number): SubtleCryptoSignAlgorithm {
 		return { name: "Ed25519" };
 	if (alg === 16)
 		return { name: "Ed448" };
+	if (alg === 18)
+		return { name: "ML-DSA-44" };
 	return { name: "RSASSA-PKCS1-v1_5" };
 }
 
@@ -173,7 +183,8 @@ export async function sign(k: Key, owner: string, type: number,
 	for (const r of sorted)
 		data.push(...nameWire(labels(owner), true), ...u16(type), 0, 1,
 		    ...u32(ttl), ...u16(r.length), ...r);
-	const sig = new Uint8Array(await crypto.subtle.sign(signParams(k.alg),
+	const sig = new Uint8Array(await crypto.subtle.sign(signParams(
+	    k.signAs ?? k.alg),
 	    k.priv, Uint8Array.from(data)));
 	return { name: owner, type: T.RRSIG, ttl,
 	    rdata: Uint8Array.from([...head, ...sig]) };
@@ -358,7 +369,7 @@ export interface Server {
 	refuse?: boolean;
 	silent?: boolean;
 	/* Fail at once, as connect() does for addresses a Worker may not reach. */
-	cancel?: boolean;
+	cancel?: boolean | string;
 	nsid?: string;
 }
 
@@ -490,7 +501,8 @@ export function world(servers: { [address: string]: Server },
 			const s = servers[address];
 			if (s?.cancel) {
 				const e = new Error(`TCP to ${address}:53 failed: ` +
-				    "Stream was cancelled.");
+				    (s.cancel === true ? "Stream was cancelled." :
+				    s.cancel));
 				e.name = "NetError";
 				throw e;
 			}

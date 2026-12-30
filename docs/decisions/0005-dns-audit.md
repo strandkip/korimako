@@ -84,6 +84,22 @@ and written out, reported like the query budget. A finding is cut at
   not told apart. At most 200 are listed for a zone, and
   `more_signatures` says when there were others. Added 30 December
   2026.
+- An algorithm the runtime cannot check makes a zone indeterminate, not
+  bogus, and its signatures are listed as unsupported. What needs no
+  support for the algorithm is still judged: a DS that matches no DNSKEY,
+  or a key with no signature in date, is an error. Added 30 December
+  2026: alg18.dnstest.dev was said to have no DNSKEY matching its DS, and
+  to have no signatures.
+- ML-DSA-44, algorithm 18, is verified as the document that IANA's
+  registry cites says (draft-westerbaan-dnssec-mldsa-03): pure ML-DSA
+  with an empty context. Workers has it behind the compatibility flag
+  `webcrypto_modern_algorithms`. Added 30 December 2026.
+- An answer from a resolver can hide several cuts at once. A zone found
+  from its signer has the zone that signs its DS, or denies it, for a
+  parent, and that zone is walked first; if nothing says which that is,
+  the SOA of each name in between is asked for. Added 30 December 2026:
+  valid.alg18.dnstest.dev was said to be bogus, because its DS was
+  checked with the keys of dnstest.dev, two cuts above.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
 

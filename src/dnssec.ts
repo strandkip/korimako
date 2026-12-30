@@ -211,6 +211,7 @@ interface Algo {
 	ver: SubtleCryptoSignAlgorithm;
 	rsa?: boolean;
 	ec?: number;		/* the length of each coordinate */
+	public?: number;	/* the length of a key imported as raw-public */
 }
 
 const ALGOS: { [a: number]: Algo } = {
@@ -228,6 +229,9 @@ const ALGOS: { [a: number]: Algo } = {
 	    ver: { name: "ECDSA", hash: "SHA-384" }, ec: 48 },
 	15: { imp: { name: "Ed25519" }, ver: { name: "Ed25519" } },
 	16: { imp: { name: "Ed448" }, ver: { name: "Ed448" } },
+	/* draft-westerbaan-dnssec-mldsa: pure ML-DSA, with no context. */
+	18: { imp: { name: "ML-DSA-44" }, ver: { name: "ML-DSA-44" },
+	    public: 1312 },
 };
 
 function b64url(b: Uint8Array): string {
@@ -307,6 +311,13 @@ async function importKey(k: DNSKEY): Promise<Imported> {
 		return subtle.importKey("raw", toBuf(Uint8Array.from([4,
 		    ...k.key])), a.imp, false, ["verify"]);
 	}
+	if (a.public !== undefined) {
+		if (k.key.length !== a.public)
+			throw new Error("malformed key");
+		/* The newer algorithms' name for raw, which the types lack. */
+		return subtle.importKey("raw-public" as "raw", toBuf(k.key),
+		    a.imp, false, ["verify"]);
+	}
 	return subtle.importKey("raw", toBuf(k.key), a.imp, false, ["verify"]);
 }
 
@@ -314,6 +325,8 @@ async function importKey(k: DNSKEY): Promise<Imported> {
  * Might this code check signatures of this algorithm? Only an import
  * shows for sure: Cloudflare Workers has no Ed448, since its WebCrypto
  * is built on BoringSSL, though Node.js, where the tests run, has it.
+ * ML-DSA-44 is the other way about: Workers has it, with the flag
+ * webcrypto_modern_algorithms, and Node.js only from version 24.
  */
 export function algorithmKnown(a: number): boolean {
 	return ALGOS[a] !== undefined;

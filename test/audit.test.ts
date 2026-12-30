@@ -35,6 +35,7 @@ import {
 	bitmap, genKey, rd, sign, world,
 } from "./world.ts";
 import { typeName } from "../src/constants.ts";
+import { keyTag } from "../src/rdata.ts";
 import {
 	type NSEC, type NSEC3, TypeMap, base32hex, lowerName, nsec3Hash,
 	proveNSEC, proveNSEC3,
@@ -814,10 +815,70 @@ test("Ed448 without WebCrypto support, as in Workers, is no error", async () => 
 		assert.ok(r.findings.some((f) => f.code ===
 		    "unsupported-by-tool"));
 		assert.equal(r.summary.validation, "indeterminate");
-		assert.deepEqual(sigs(r, 2), []);
+		/* Signed, and the list says so. */
+		assert.ok(sigs(r, 2).length > 3);
+		assert.ok(sigs(r, 2).every((s) => s.result === "unsupported"));
 	} finally {
 		crypto.subtle.importKey = imp;
 	}
+});
+
+/* A key of an algorithm that nothing can check yet. */
+async function strange(): Promise<Key> {
+	const k = await genKey(13);
+	const rdata = Uint8Array.from(k.rdata);
+	rdata[3] = 19;
+	return { ...k, alg: 19, signAs: 13, rdata, tag: keyTag(rdata) };
+}
+
+test("an algorithm the tool does not know leaves a zone unjudged", async () => {
+	/* As alg18.dnstest.dev was, on 30 December 2026. */
+	const k = await strange();
+	const r = await audit({ exampleKeys: [k] });
+	assert.equal(r.summary.validation, "indeterminate");
+	assert.deepEqual(codes(r), ["algorithm-validation-optional"],
+	    JSON.stringify(r.findings, null, 1));
+	assert.equal(r.findings.filter((f) => f.code ===
+	    "unsupported-by-tool").length, 1);
+	const l = sigs(r, 2);
+	assert.ok(l.some((s) => s.type === "DNSKEY" && s.key_tag === k.tag));
+	assert.ok(l.every((s) => s.result === "unsupported"));
+	/* What can be seen without the algorithm is still a fault. */
+	const now = Math.floor(Date.now() / 1000);
+	const old = await audit({ exampleKeys: [k], example: {
+	    inception: now - 40 * 86400, expiration: now - 86400 } });
+	assert.equal(old.summary.validation, "bogus");
+	assert.ok(codes(old).includes("dnskey-unsigned"));
+	const lost = await audit({ exampleKeys: [k], exampleDS:
+	    [await dsFor("example.test.", await strange())] });
+	assert.equal(lost.summary.validation, "bogus");
+	assert.ok(codes(lost).includes("ds-no-key"));
+});
+
+test("a DS digest the tool cannot compute is no error", async () => {
+	const ds = await dsFor("example.test.", keys.example);
+	ds[3] = 5;
+	const r = await audit({ exampleDS: [ds] });
+	assert.equal(r.summary.validation, "indeterminate");
+	assert.ok(!codes(r).includes("dnskey-unsigned") &&
+	    !codes(r).includes("ds-no-key"), JSON.stringify(r.findings, null, 1));
+	/* Its signatures can be checked, though nothing vouches for them. */
+	assert.ok(sigs(r, 2).every((s) => s.result === "valid"));
+});
+
+const mldsa = await crypto.subtle.generateKey({ name: "ML-DSA-44" }, true,
+    ["sign", "verify"]).then(() => true, () => false);
+
+test("ML-DSA-44 validates where WebCrypto has it", { skip: !mldsa &&
+    "no ML-DSA in this Node.js" }, async () => {
+	const k = await genKey(18);
+	const r = await audit({ exampleKeys: [k] });
+	assert.equal(r.summary.validation, "secure",
+	    JSON.stringify(r.findings, null, 1));
+	assert.deepEqual(codes(r), ["algorithm-validation-optional"]);
+	const bad = await audit({ exampleKeys: [k], example: {
+	    signWith: [{ ...await genKey(18), tag: k.tag }] } });
+	assert.equal(bad.summary.validation, "bogus");
 });
 
 test("a SHA-1 DS draws the registry's MUST NOT for delegation", async () => {
@@ -892,6 +953,49 @@ test("a cut served by the parent's own servers is found", async () => {
 	assert.ok(r.findings.some((f) => f.code === "hidden-cut"));
 	assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
 	    [".", "test.", "example.test."]);
+});
+
+test("a cut that the resolver's answer skips is found from the DS", async () => {
+	/*
+	 * As valid.alg18.dnstest.dev, on 30 December 2026: read through the
+	 * resolver, the answer names only the lowest zone, whose DS is
+	 * signed by a zone in between, not by the last one seen.
+	 */
+	const on = "172.64.33.1";
+	const zone = async (apex: string, below?: string, k?: Key):
+	    Promise<ZoneSpec> => ({ apex, keys: apex.startsWith("open.") ? [] :
+	    [keys.other], records: [
+		[apex, T.SOA, 3600, rd.SOA("ns1.example.test.", 1)],
+		[apex, T.NS, 3600, rd.NS("ns1.example.test.")],
+		[apex, T.A, 300, rd.A("198.51.100.81")],
+		...(below === undefined ? [] : [
+			[below, T.NS, 3600, rd.NS("ns1.example.test.")],
+			...(k ? [[below, T.DS, 3600, await dsFor(below, k)]] : []),
+		] as ZoneSpec["records"]),
+	    ] });
+	const run = async (mid: string, ds = mid === "a") => {
+		const chain = ["example.test.", `${mid}.example.test.`,
+		    `b.${mid}.example.test.`, `c.b.${mid}.example.test.`];
+		const signed = mid === "a";
+		const r = await audit({ exampleAddrs: [on, "172.64.32.1"],
+		    extra: [[chain[1], T.NS, 3600, rd.NS("ns1.example.test.")],
+			...(signed ? [[chain[1], T.DS, 3600, await dsFor(chain[1],
+			keys.other)]] as ZoneSpec["records"] : [])],
+		    moreServers: { [on]: [
+			await zone(chain[1], chain[2], ds ? keys.other :
+			undefined), await zone(chain[2], chain[3], keys.other),
+			await zone(chain[3])] } }, { name: chain[3] });
+		assert.deepEqual(r.zones.map((z) => (z as { zone: string }).zone),
+		    [".", "test.", ...chain], JSON.stringify(r.findings, null, 1));
+		return r;
+	};
+	const r = await run("a");
+	assert.equal(r.summary.validation, "secure",
+	    JSON.stringify(r.findings, null, 1));
+	assert.deepEqual(codes(r).filter((c) => c !== "few-servers"), []);
+	assert.equal((await run("open")).summary.validation, "insecure");
+	/* An unsigned zone's DS has no signer to tell whose it is. */
+	assert.equal((await run("open", true)).summary.validation, "insecure");
 });
 
 /* nic.test., unsigned, as the test below says. */
@@ -1106,6 +1210,19 @@ test("the E and F root servers are explained with care", async () => {
 	assert.match(f.message, /E is run by NASA and F by ISC/);
 	assert.doesNotMatch(f.message, /Cloudflare (runs|operates)/);
 	assert.ok(!codes(r).includes("no-response"));
+});
+
+test("each way the runtime says that it may not connect is known", async () => {
+	for (const why of ["Stream was cancelled.", "Network connection lost.",
+	    "proxy request failed, cannot connect to the specified address"]) {
+		const w = await build({ exampleServers: { "198.51.100.22":
+		    { cancel: why } } });
+		const r = await runAudit(w.t, { name: "www.example.test",
+		    families: ["ipv4"] }, w.opts);
+		assert.ok(!codes(r).includes("no-response"), why);
+		assert.ok(r.findings.some((f) => f.code ===
+		    "unreachable-from-vantage"), why);
+	}
 });
 
 test("a zone read through the resolver says where its referral came from", async () => {
