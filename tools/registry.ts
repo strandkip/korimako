@@ -31,15 +31,9 @@
  *	node --experimental-strip-types tools/registry.ts > src/registry.ts
  */
 
-const ALG_CSV =
-    "https://www.iana.org/assignments/dns-sec-alg-numbers/dns-sec-alg-numbers-1.csv";
-const ALG_XML =
-    "https://www.iana.org/assignments/dns-sec-alg-numbers/dns-sec-alg-numbers.xml";
-const DS_CSV =
-    "https://www.iana.org/assignments/ds-rr-types/ds-rr-types-1.csv";
-const DS_XML =
-    "https://www.iana.org/assignments/ds-rr-types/ds-rr-types.xml";
-const ANCHORS = "https://data.iana.org/root-anchors/root-anchors.xml";
+import { ALG_CSV, ALG_XML, ANCHORS, type Entry, DS_CSV, DS_XML, names,
+    readAnchors, table, updated } from "../src/iana.ts";
+
 const HINTS = "https://www.internic.net/domain/named.root";
 const CF4 = "https://www.cloudflare.com/ips-v4/";
 const CF6 = "https://www.cloudflare.com/ips-v6/";
@@ -51,158 +45,10 @@ async function get(url: string): Promise<string> {
 	return await res.text();
 }
 
-/* RFC 4180 CSV, quoted fields and all. */
-export function parseCSV(text: string): string[][] {
-	const rows: string[][] = [];
-	let row: string[] = [], field = "", quoted = false;
-	for (let i = 0; i < text.length; i++) {
-		const c = text[i];
-		if (quoted) {
-			if (c === '"' && text[i + 1] === '"') {
-				field += '"';
-				i++;
-			} else if (c === '"')
-				quoted = false;
-			else
-				field += c;
-		} else if (c === '"')
-			quoted = true;
-		else if (c === ",") {
-			row.push(field);
-			field = "";
-		} else if (c === "\n" || c === "\r") {
-			if (c === "\r" && text[i + 1] === "\n")
-				i++;
-			row.push(field);
-			rows.push(row);
-			row = [];
-			field = "";
-		} else
-			field += c;
-	}
-	if (field !== "" || row.length > 0) {
-		row.push(field);
-		rows.push(row);
-	}
-	return rows.filter((r) => r.some((f) => f.trim() !== ""));
-}
-
-const LEVELS = ["MUST", "MUST NOT", "RECOMMENDED", "NOT RECOMMENDED",
-    "MAY"];
-
-interface Entry {
-	number: number;
-	name: string;
-	use: [string, string];		/* signing or delegation, validation */
-	implement: [string, string];
-}
-
-const flat = (s: string) => s.replace(/\s+/g, " ").trim();
-
-export function table(csv: string, nameCol: string, use: string,
-    impl: string): Entry[] {
-	const rows = parseCSV(csv);
-	/* IANA's headers wrap across lines inside their quotes. */
-	const norm = (h: string) => flat(h).toLowerCase();
-	const head = rows[0].map(norm);
-	const col = (h: string) => {
-		const i = head.indexOf(norm(h));
-		if (i < 0)
-			throw new Error(`no column "${h}" in ${head.join(", ")}`);
-		return i;
-	};
-	const num = head.indexOf("number") >= 0 ? col("number") : col("value");
-	const nm = col(nameCol);
-	const cols = [col(`Use for DNSSEC ${use}`),
-	    col("Use for DNSSEC Validation"),
-	    col(`Implement for DNSSEC ${impl}`),
-	    col("Implement for DNSSEC Validation")];
-	const out: Entry[] = [];
-	for (const r of rows.slice(1)) {
-		if (!/^[0-9]+$/.test(r[num].trim()))
-			continue;		/* a range: unassigned or reserved */
-		const v = cols.map((c) => flat(r[c] ?? ""));
-		if (v.every((x) => x === ""))
-			continue;
-		for (const x of v)
-			if (!LEVELS.includes(x))
-				throw new Error(`row ${r[num]}: unknown level "${x}"`);
-		out.push({ number: Number(r[num]), name: flat(r[nm]),
-		    use: [v[0], v[1]], implement: [v[2], v[3]] });
-	}
-	return out;
-}
-
-/*
- * Every number the algorithm registry lists, zone signing or not: DH has
- * no levels, and still has a name.
- */
-export function names(csv: string): [number, string, string][] {
-	const rows = parseCSV(csv);
-	const head = rows[0].map((h) => flat(h).toLowerCase());
-	const [n, m, d] = ["number", "mnemonic", "description"].map((h) => {
-		const i = head.indexOf(h);
-		if (i < 0)
-			throw new Error(`no column "${h}" in ${head.join(", ")}`);
-		return i;
-	});
-	return rows.slice(1).filter((r) => /^[0-9]+$/.test(r[n].trim()))
-	    .map((r) => [Number(r[n]), flat(r[m] ?? "") || flat(r[d]),
-	    flat(r[d])]);
-}
-
 export function renderNames(e: [number, string, string][]): string {
 	return e.map(([n, name, description]) => `\t${n}: ` +
 	    `[${JSON.stringify(name)}, ${JSON.stringify(description)}],\n`)
 	    .join("");
-}
-
-function updated(xml: string): string {
-	const m = /<updated>([0-9]{4}-[0-9]{2}-[0-9]{2})<\/updated>/.exec(xml);
-	if (m === null)
-		throw new Error("no <updated> date");
-	return m[1];
-}
-
-interface Anchor {
-	keyTag: number;
-	algorithm: number;
-	digestType: number;
-	digest: string;
-	validFrom?: string;
-	validUntil?: string;
-}
-
-function anchors(xml: string): Anchor[] {
-	const out: Anchor[] = [];
-	const re = /<KeyDigest\b([^>]*)>([\s\S]*?)<\/KeyDigest>/g;
-	for (let m = re.exec(xml); m !== null; m = re.exec(xml)) {
-		const attr = (a: string) => new RegExp(`${a}="([^"]*)"`)
-		    .exec(m[1])?.[1];
-		const el = (e: string) => {
-			const v = new RegExp(`<${e}>\\s*([^<]*?)\\s*</${e}>`)
-			    .exec(m[2])?.[1];
-			if (v === undefined)
-				throw new Error(`KeyDigest without ${e}`);
-			return v;
-		};
-		const a: Anchor = {
-			keyTag: Number(el("KeyTag")),
-			algorithm: Number(el("Algorithm")),
-			digestType: Number(el("DigestType")),
-			digest: el("Digest").toUpperCase(),
-		};
-		const from = attr("validFrom");
-		if (from !== undefined)
-			a.validFrom = from;
-		const until = attr("validUntil");
-		if (until !== undefined)
-			a.validUntil = until;
-		out.push(a);
-	}
-	if (out.length === 0)
-		throw new Error("no KeyDigest elements");
-	return out;
 }
 
 interface Hint {
@@ -255,7 +101,7 @@ async function main(): Promise<void> {
 	const algs = table(algCsv, "Mnemonic", "Signing", "Signing");
 	const digests = table(dsCsv, "Description", "Delegation",
 	    "Delegation");
-	const ta = anchors(anc);
+	const ta = await readAnchors(anc);
 	const h = hints(hin);
 	/* query.ts's licence header, to the end of its comment. */
 	const src = (await import("node:fs")).readFileSync(

@@ -23,7 +23,7 @@ reached from a Worker, so for those zones the tool asks 1.1.1.1 over
 DoH with CD set, and labels the result as not authoritative.
 
 Algorithm and digest policy comes only from the IANA registries that
-RFC 9904 set up, as snapshotted in `src/registry.ts`. If the registry
+RFC 9904 set up, as last fetched (decision 0008). If the registry
 does not say enough to judge something an RFC says, the fix is to the
 registry, through an Internet-Draft, not a special case in the tool.
 
@@ -102,6 +102,8 @@ and written out, reported like the query budget. A finding is cut at
   checked with the keys of dnstest.dev, two cuts above.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
+  Since 30 December 2026 it is the spare: korimako fetches the
+  registries and the trust anchors itself (decision 0008).
 - Each audit's `policy` gives IANA's name and levels for every algorithm
   and digest type it saw, so that whoever shows an audit needs no table
   of their own, and one that is kept says what the registry said that day

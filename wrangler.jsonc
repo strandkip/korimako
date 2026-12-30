@@ -45,12 +45,15 @@
 	"durable_objects": {
 		"bindings": [
 			{ "name": "AUDITS", "class_name": "AuditCounter" },
-			{ "name": "QUESTIONS", "class_name": "QuestionCounter" }
+			{ "name": "QUESTIONS", "class_name": "QuestionCounter" },
+			// IANA's registries and the trust anchors, fetched daily.
+			{ "name": "REGISTRIES", "class_name": "RegistryKeeper" }
 		]
 	},
 	"migrations": [
 		{ "tag": "v1", "new_sqlite_classes": ["AuditCounter"] },
-		{ "tag": "v2", "new_sqlite_classes": ["QuestionCounter"] }
+		{ "tag": "v2", "new_sqlite_classes": ["QuestionCounter"] },
+		{ "tag": "v3", "new_sqlite_classes": ["RegistryKeeper"] }
 	],
 	// A ceiling in case the code ever forgets its own budget: an audit
 	// sends at most 1,000 queries (src/audit.ts, LIMITS).

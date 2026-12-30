@@ -35,6 +35,7 @@ import {
 	RESOLVERS, type Transport, runQuery, toJSON, toWire,
 } from "./query.ts";
 import { renderTransfer, runTransfer, transferArgs } from "./transfer.ts";
+import type { Registries } from "./iana.ts";
 import { DEFAULT_ALGORITHM, TSIG_ALGORITHMS } from "./tsig.ts";
 import { DnsInputError, DnsParseError } from "./wire.ts";
 
@@ -353,6 +354,8 @@ export interface CallContext {
 	admitAudit?: () => Promise<string | null>;
 	/* The same for a zone transfer. */
 	admitTransfer?: () => Promise<string | null>;
+	/* IANA's registries as last fetched, if they can be had. */
+	registries?: () => Promise<Registries | undefined>;
 	/*
 	 * Asks to send this many questions. Returns how many may go, or an
 	 * error message.
@@ -467,7 +470,8 @@ async function callAudit(t: Transport, args: { [k: string]: unknown },
 			    null;
 			if (refused !== null)
 				throw new DnsInputError(refused);
-			const full = await runAudit(t, rest, { colo: ctx.colo });
+			const full = await runAudit(t, rest, { colo: ctx.colo,
+			    registries: await ctx.registries?.() });
 			return evidence === true ? full : compact(full);
 		})();
 		const text = format === "json" ? JSON.stringify(r, null, 1) :

@@ -13,3 +13,4 @@ why.
 | [0005](0005-dns-audit.md) | A delegation audit, with policy from the IANA registries | Proposed |
 | [0006](0006-lists-of-names.md) | Lists of names, limited by the question | Accepted |
 | [0007](0007-zone-transfers.md) | Zone transfers, with TSIG | Proposed |
+| [0008](0008-registries-fetched.md) | IANA's registries and trust anchors, fetched daily | Accepted |

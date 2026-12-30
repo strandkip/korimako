@@ -26,12 +26,14 @@
  * count and nothing else. Another object of the same class counts
  * dns_transfer. QuestionCounter does the same for the
  * questions of dns_query_many, and counts them for each client address
- * by the minute, in memory only. Like net.ts, this is the only file that imports its runtime module, so
- * the tests never load it.
+ * by the minute, in memory only. RegistryKeeper is no counter: it keeps
+ * IANA's registries and the trust anchors. Like net.ts, this is the only
+ * file that imports its runtime module, so the tests never load it.
  */
 
 import { DurableObject } from "cloudflare:workers";
 import { Allowance, type Grant, type Hour } from "./allowance.ts";
+import { Keeper, type Registries } from "./iana.ts";
 
 interface Window {
 	hour: number;
@@ -79,5 +81,19 @@ export class QuestionCounter extends DurableObject {
 	    Promise<void> {
 		this.allowance.giveBack(Date.now(), taken, client, n);
 		await this.ctx.storage.put("hour", this.allowance.total());
+	}
+}
+
+/* How long IANA has to answer each request. */
+const PATIENCE = 20_000;
+
+export class RegistryKeeper extends DurableObject {
+	private keeper = new Keeper(this.ctx.storage, (url) => fetch(url,
+	    { redirect: "manual", signal: AbortSignal.timeout(PATIENCE),
+	    headers: { "user-agent": "korimako" } }),
+	    (p) => this.ctx.waitUntil(p));
+
+	async current(): Promise<Registries> {
+		return this.keeper.current(Date.now());
 	}
 }

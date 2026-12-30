@@ -25,6 +25,7 @@ import { AUDITS_PER_HOUR, AUDITS_PER_MINUTE, BATCH_MAX, MANY,
     TRANSFERS_PER_HOUR, TRANSFERS_PER_MINUTE } from "./limits.ts";
 import type { Grant } from "./allowance.ts";
 import { clientKey } from "./client.ts";
+import type { Registries } from "./iana.ts";
 import { VERSION, handleRpc } from "./mcp.ts";
 import { aboutHtml, aboutText, wantsHtml } from "./page.ts";
 import type { Transport } from "./query.ts";
@@ -60,6 +61,11 @@ export interface Env {
 			giveBack(taken: number, client: string, n: number):
 			    Promise<void>;
 		};
+	};
+	/* IANA's registries and the trust anchors, fetched daily and kept. */
+	REGISTRIES?: {
+		idFromName(name: string): unknown;
+		get(id: unknown): { current(): Promise<Registries> };
 	};
 }
 
@@ -214,9 +220,18 @@ export async function handleRequest(req: Request, env: Env,
 		/* Failing to give back only leaves the client with less. */
 		await counter?.giveBack(taken, key, n).catch(() => {});
 	};
+	const registries = async (): Promise<Registries | undefined> => {
+		try {
+			return await env.REGISTRIES?.get(
+			    env.REGISTRIES.idFromName("iana")).current();
+		} catch {
+			return undefined;	/* the compiled copy will do */
+		}
+	};
 	const cf = (req as { cf?: { colo?: unknown } }).cf;
 	const out = await handleRpc(t, body, { admitAudit, admitMany, giveBack,
-	    admitTransfer, colo: typeof cf?.colo === "string" ? cf.colo : undefined });
+	    admitTransfer, registries,
+	    colo: typeof cf?.colo === "string" ? cf.colo : undefined });
 	if (out === null)
 		return new Response(null, { status: 202 });
 	return json(out);
