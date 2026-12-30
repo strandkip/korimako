@@ -219,7 +219,8 @@ export const TOOLS = [
 		    "on; then each denial-of-existence proof step by step " +
 		    "(closest encloser, next closer name, wildcard, and the " +
 		    "NSEC or NSEC3 record that matches or covers each); then " +
-		    "the zones, and the queries the findings cite. With " +
+		    "the zones, each with its keys, its signatures and whether " +
+		    "they hold, and the queries the findings cite. With " +
 		    "evidence set, every query and every distinct response " +
 		    "follows, which can run to 200,000 characters. The final zone and its parent are audited at " +
 		    "every address; the cuts above are sampled unless " +

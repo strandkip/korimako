@@ -67,6 +67,10 @@ and written out, reported like the query budget. A finding is cut at
   that holds is a warning. Added 30 December 2026: dnssec-failed.org had
   an expired signature by its KSK, and the audit said only that its DS
   matched no key.
+- Each zone lists its RRSIGs, one entry however many servers sent it,
+  so that a program can draw the chain of trust from the JSON. At most
+  200 are listed for a zone, and `more_signatures` says when there were
+  others. Added 30 December 2026.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
   like the rest, and a weekly workflow fails if IANA has changed it.
 

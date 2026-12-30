@@ -29,7 +29,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { AUDITS_PER_HOUR, type Env, handleRequest } from "../src/app.ts";
-import { type AuditResult, auditText, runAudit } from "../src/audit.ts";
+import { type AuditResult, auditText, compact, runAudit } from "../src/audit.ts";
 import {
 	type Key, type RR, type Server, T, type ZoneSpec, Zone, dsFor, encodeResponse,
 	bitmap, genKey, rd, sign, world,
@@ -177,6 +177,9 @@ async function audit(o: Opts = {}, args: { [k: string]: unknown } = {}):
 	return { ...r, sent: w.sent };
 }
 
+const sigs = (r: AuditResult, zone: number) => (r.zones[zone] as
+    { signatures: { [k: string]: unknown }[] }).signatures;
+
 const codes = (r: AuditResult) => r.findings
     .filter((f) => f.severity !== "notice").map((f) => f.code).sort();
 
@@ -302,6 +305,58 @@ test("a KSK's expired RRSIG beside a ZSK's good one is reported", async () => {
 	const f = r.findings.find((x) => x.code === "sig-expired");
 	assert.equal(f?.severity, "warning");
 	assert.match(f.message, new RegExp(`DNSKEY .* by key ${ksk.tag} on `));
+	/* The list has both, and who made each. */
+	const l = sigs(r, 2).filter((x) => x.type === "DNSKEY");
+	assert.deepEqual(l.map((x) => [x.key_tag, x.result]).sort(),
+	    [[ksk.tag, "expired"], [zsk.tag, "valid"]].sort());
+	assert.equal(l.find((x) => x.key_tag === ksk.tag)?.expiration,
+	    new Date((now - 86400) * 1000).toISOString());
+	assert.match(auditText(r), new RegExp(
+	    `RRSIG:.*${ksk.tag} expired over DNSKEY`));
+});
+
+test("each zone lists its signatures and what became of them", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const r = await audit({ example: { inception: now - 5 * 86400,
+	    expiration: now + 20 * 86400 } });
+	assert.deepEqual(r.zones.map((_, i) => sigs(r, i).every((x) =>
+	    x.result === "valid")), [true, true, true]);
+	assert.ok(sigs(r, 1).some((x) => x.owner === "example.test." &&
+	    x.type === "DS" && x.key_tag === keys.test.tag));
+	const a = sigs(r, 2).filter((x) => x.owner === "www.example.test." &&
+	    x.type === "A");
+	/* Two servers sent it; it is listed once, with both responses. */
+	assert.equal(a.length, 1);
+	assert.equal(a[0].algorithm, 13);
+	assert.equal(a[0].inception, new Date((now - 5 * 86400) * 1000)
+	    .toISOString());
+	assert.ok((a[0].responses as string[]).every((x) => x in r.responses));
+	assert.ok((a[0].responses as string[]).length > 0);
+	/* Without the evidence, its response ids would lead nowhere. */
+	assert.ok(sigs(compact(r), 2).every((x) => x.responses === undefined));
+	assert.equal(sigs(compact(r), 2).length, sigs(r, 2).length);
+});
+
+test("a signature by a key the zone does not publish is no-key", async () => {
+	const r = await audit({ exampleDS: [await dsFor("example.test.",
+	    keys.other)], example: { signWith: [keys.other] } });
+	assert.ok(sigs(r, 2).length > 0);
+	assert.ok(sigs(r, 2).every((x) => x.result === "no-key" &&
+	    x.key_tag === keys.other.tag));
+});
+
+test("a zone lists only so many signatures", async () => {
+	const w = await build();
+	const s = w.example.withSigs("www.example.test.", T.A, true)
+	    .find((x) => x.type === T.RRSIG) as RR;
+	/* The inception is the 12th to 15th octets of the RDATA. */
+	const r = await changed((o) => { o.answer.push(...[...Array(300).keys()]
+	    .map((i) => { const rdata = Uint8Array.from(s.rdata);
+		rdata[14] = i >> 8; rdata[15] = i; return { ...s, rdata }; })); });
+	assert.equal(sigs(r, 2).length, 200);
+	assert.equal((r.zones[2] as { more_signatures?: boolean })
+	    .more_signatures, true);
+	assert.match(auditText(r), /RRSIG: .*, and more/);
 });
 
 test("a zone with a DS and no keys has no signatures to miss", async () => {

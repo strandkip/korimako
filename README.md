@@ -113,6 +113,14 @@ next closer name and the wildcard, each with its hash and the record
 that matches or covers it, and whether the proof holds, holds only
 through opt-out, or fails.
 
+Each zone lists the RRSIGs seen, with the key that made each, its dates
+and what became of it: `valid`, `invalid`, `expired`, `not-yet-valid`,
+`no-key` (the zone publishes no such key), `unsupported` or
+`not-checked`. `valid` says that a key in the zone verifies it, so in a
+bogus zone it is not to be trusted. A zone that is insecure, or cannot
+be judged, lists none, since its signatures are not checked. JSON has
+every field; the text has a line for each zone.
+
 The summary ends with the answer in one line. By default only the
 queries that findings and proofs cite are listed, since a full audit
 can run to 200,000 characters; `evidence` adds every query and every
