@@ -866,6 +866,49 @@ test("a DS digest the tool cannot compute is no error", async () => {
 	assert.ok(sigs(r, 2).every((s) => s.result === "valid"));
 });
 
+test("algorithms not for signing zones leave a zone unsigned", async () => {
+	/* DS for algorithms 2 and 4 are published in several TLDs. */
+	for (const [alg, code] of [[2, "algorithm-not-for-zones"],
+	    [4, "algorithm-not-for-zones"], [200, "algorithm-unassigned"]] as
+	    [number, string][]) {
+		const ds = await dsFor("example.test.", keys.example);
+		ds[2] = alg;
+		const r = await audit({ exampleDS: [ds] });
+		assert.equal(r.summary.validation, "insecure", `${alg}`);
+		assert.deepEqual(codes(r), [code, "digest-treated-insecure"]);
+	}
+	const ds = await dsFor("example.test.", keys.example);
+	ds[3] = 13;
+	const r = await audit({ exampleDS: [ds] });
+	assert.equal(r.summary.validation, "insecure");
+	assert.ok(codes(r).includes("digest-unassigned"));
+});
+
+test("each audit says what the registry said of what it saw", async () => {
+	const ds = await dsFor("example.test.", keys.example);
+	const dh = Uint8Array.from(ds), none = Uint8Array.from(ds);
+	dh[2] = 2;
+	none[2] = 200;
+	const r = await audit({ exampleDS: [ds, dh, none,
+	    await dsFor("example.test.", keys.example, 1)] });
+	const p = r.policy as { algorithms: object; digests: object };
+	assert.deepEqual(p.algorithms, {
+		2: { name: "DH", description: "Diffie-Hellman", signing: null,
+		    validation: null },
+		13: { name: "ECDSAP256SHA256",
+		    description: "ECDSA Curve P-256 with SHA-256",
+		    signing: "RECOMMENDED", validation: "RECOMMENDED" },
+		200: { name: null, description: null, signing: null,
+		    validation: null },
+	});
+	assert.deepEqual(p.digests, {
+		1: { name: "SHA-1", delegation: "MUST NOT",
+		    validation: "RECOMMENDED" },
+		2: { name: "SHA-256", delegation: "RECOMMENDED",
+		    validation: "RECOMMENDED" },
+	});
+});
+
 const mldsa = await crypto.subtle.generateKey({ name: "ML-DSA-44" }, true,
     ["sign", "verify"]).then(() => true, () => false);
 

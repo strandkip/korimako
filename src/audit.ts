@@ -47,8 +47,9 @@ import {
 } from "./dnssec.ts";
 import { RESOLVERS, type Transport, isIPv6 } from "./query.ts";
 import {
-	ALGORITHMS, ALGORITHMS_UPDATED, DIGESTS,
-	DIGESTS_UPDATED, ROOT_HINTS, ROOT_HINTS_VERSION, TRUST_ANCHORS,
+	ALGORITHMS, ALGORITHMS_UPDATED, ALGORITHM_NAMES, DIGESTS,
+	DIGESTS_UPDATED, type Policy, ROOT_HINTS, ROOT_HINTS_VERSION,
+	TRUST_ANCHORS,
 } from "./registry.ts";
 import {
 	DnsInputError, DnsParseError, type Message, type Record,
@@ -2040,15 +2041,17 @@ class Audit {
 			ds = t.ds;
 		}
 		/* RFC 4035 section 5.2, with the registry deciding support. */
-		const usable = ds.filter((d) =>
-		    DIGESTS[d.digestType]?.use[1] !== "MUST NOT" &&
-		    ALGORITHMS[d.algorithm]?.use[1] !== "MUST NOT");
+		const may = (p: Policy | undefined) => p !== undefined &&
+		    p.use[1] !== "MUST NOT";
+		const usable = ds.filter((d) => may(DIGESTS[d.digestType]) &&
+		    may(ALGORITHMS[d.algorithm]));
 		if (usable.length === 0) {
 			z.state = "insecure";
 			this.find("digest-treated-insecure", "error", z, `every DS ` +
-			    `for ${z.text} uses a digest type or algorithm the ` +
-			    `registry says MUST NOT be used for validation, so ` +
-			    `validators treat the zone as unsigned`, [],
+			    `for ${z.text} uses a digest type or algorithm that the ` +
+			    `registry says MUST NOT be used for validation, or does ` +
+			    `not give for signing zones, so validators treat the ` +
+			    `zone as unsigned`, [],
 			    "RFC 4035 section 5.2; RFC 9904");
 			this.collectKeys(z);
 			return;
@@ -2284,15 +2287,60 @@ class Audit {
 
 	/* ---- The registry ---- */
 
+	/* An algorithm that the registry has no levels for. */
+	unlisted(z: Zone, what: string, a: number): void {
+		const n = ALGORITHM_NAMES[a];
+		if (n === undefined)
+			this.find("algorithm-unassigned", "warning", z, `${what} ` +
+			    `names algorithm ${a}, which is not in the registry`,
+			    [], "RFC 9904");
+		else
+			this.find("algorithm-not-for-zones", "warning", z,
+			    `${what} names algorithm ${a}, ${n[0]}, which the ` +
+			    `registry does not give for signing zones`, [],
+			    "RFC 9904");
+	}
+
+	/* What the registry said of each algorithm and digest type seen. */
+	named(): { algorithms: object; digests: object } {
+		const algs = new Set<number>(), digs = new Set<number>();
+		for (const a of this.liveAnchors(this.t.now())) {
+			algs.add(a.algorithm);
+			digs.add(a.digestType);
+		}
+		for (const z of this.zones) {
+			for (const k of this.allKeys(z))
+				algs.add(k.algorithm);
+			for (const d of z.dsSeen) {
+				algs.add(d.algorithm);
+				digs.add(d.digestType);
+			}
+			for (const s of z.signatures.values())
+				algs.add(s.sig.algorithm);
+		}
+		const of = (from: Set<number>, f: (n: number) => object) =>
+		    Object.fromEntries([...from].sort((a, b) => a - b)
+		    .map((n) => [n, f(n)]));
+		return {
+			algorithms: of(algs, (n) => ({
+				name: ALGORITHM_NAMES[n]?.[0] ?? null,
+				description: ALGORITHM_NAMES[n]?.[1] ?? null,
+				signing: ALGORITHMS[n]?.use[0] ?? null,
+				validation: ALGORITHMS[n]?.use[1] ?? null })),
+			digests: of(digs, (n) => ({
+				name: DIGESTS[n]?.name ?? null,
+				delegation: DIGESTS[n]?.use[0] ?? null,
+				validation: DIGESTS[n]?.use[1] ?? null })),
+		};
+	}
+
 	policy(): void {
 		for (const z of this.zones) {
 			const algs = z.algorithms;
 			for (const a of algs) {
 				const p = ALGORITHMS[a];
 				if (p === undefined)
-					this.find("algorithm-unassigned", "warning", z,
-					    `DNSKEY algorithm ${a} is not in the registry`, [],
-					    "RFC 9904");
+					this.unlisted(z, "DNSKEY", a);
 				else if (p.use[0] === "MUST NOT")
 					this.find("algorithm-must-not-sign", "warning", z,
 					    `signed with ${p.name} (${a}); the registry says ` +
@@ -2328,9 +2376,7 @@ class Audit {
 					    `the registry says Use for DNSSEC Delegation: ` +
 					    `MUST NOT`, [], "RFC 9904");
 				if (ALGORITHMS[d.algorithm] === undefined)
-					this.find("algorithm-unassigned", "warning", z, `DS ` +
-					    `${d.keyTag} names algorithm ${d.algorithm}, which ` +
-					    `is not in the registry`, [], "RFC 9904");
+					this.unlisted(z, `DS ${d.keyTag}`, d.algorithm);
 			}
 			/*
 			 * Key sizes for the zones audited in full, not the root:
@@ -2537,7 +2583,7 @@ class Audit {
 			    ds_rr_types: DIGESTS_UPDATED,
 			    root_hints: ROOT_HINTS_VERSION,
 			    trust_anchors: this.liveAnchors(this.t.now()).map((a) =>
-			    a.keyTag) },
+			    a.keyTag), ...this.named() },
 			summary: { validation, answer: this.answer ||
 			    `none for ${nameText(this.qname)} ` +
 			    `${typeName(this.qtype)}: ${this.stopped ??

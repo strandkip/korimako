@@ -133,6 +133,30 @@ export function table(csv: string, nameCol: string, use: string,
 	return out;
 }
 
+/*
+ * Every number the algorithm registry lists, zone signing or not: DH has
+ * no levels, and still has a name.
+ */
+export function names(csv: string): [number, string, string][] {
+	const rows = parseCSV(csv);
+	const head = rows[0].map((h) => flat(h).toLowerCase());
+	const [n, m, d] = ["number", "mnemonic", "description"].map((h) => {
+		const i = head.indexOf(h);
+		if (i < 0)
+			throw new Error(`no column "${h}" in ${head.join(", ")}`);
+		return i;
+	});
+	return rows.slice(1).filter((r) => /^[0-9]+$/.test(r[n].trim()))
+	    .map((r) => [Number(r[n]), flat(r[m] ?? "") || flat(r[d]),
+	    flat(r[d])]);
+}
+
+export function renderNames(e: [number, string, string][]): string {
+	return e.map(([n, name, description]) => `\t${n}: ` +
+	    `[${JSON.stringify(name)}, ${JSON.stringify(description)}],\n`)
+	    .join("");
+}
+
 function updated(xml: string): string {
 	const m = /<updated>([0-9]{4}-[0-9]{2}-[0-9]{2})<\/updated>/.exec(xml);
 	if (m === null)
@@ -260,6 +284,10 @@ export interface Policy {
 export const ALGORITHMS_UPDATED = "${updated(algXml)}";
 export const ALGORITHMS: { [n: number]: Policy } = {
 ${render(algs)}};
+
+/* Mnemonic and description, of those not for signing zones too. */
+export const ALGORITHM_NAMES: { [n: number]: [string, string] } = {
+${renderNames(names(algCsv))}};
 
 /* Digest Algorithms, ${DS_XML} */
 export const DIGESTS_UPDATED = "${updated(dsXml)}";
