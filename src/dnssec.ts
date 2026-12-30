@@ -486,9 +486,11 @@ async function mtlVerify(cache: KeyCache, k: CryptoKey,
 	if (s === null || !pathFits(s.path))
 		return "invalid";
 	const { path } = s;
+	/* A full signature has to hold by its own ladder. */
 	const from = s.ladder !== null ? [s.ladder] : ladders.with(path);
 	if (from.length === 0)
 		return ladders.whole ? "invalid" : "unsupported";
+	/* cSHAKE128 absorbs 168 octets at a time: two such for each step. */
 	if (!cache.mayHash(data.length + 336 * (1 + path.siblings.length)))
 		return "unsupported";
 	const h = rungHash(path, data);

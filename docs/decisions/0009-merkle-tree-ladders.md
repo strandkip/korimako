@@ -21,7 +21,9 @@ the paths and ladders, `src/cshake.ts` the hash, and WebCrypto the ML-DSA.
 - **A signature is judged with its response.** A server may leave a ladder
   out of all but the first RRSIG that needs it. We look for it anywhere in
   the same response, and in no other: a server has to send it (section
-  5.4). We do not object if it comes later than the first.
+  5.4). We do not object if it comes later than the first. An RRSIG that
+  has a ladder is a full signature, which has to hold by itself, so it is
+  judged by its own ladder alone.
 - **Except through a resolver.** One that does not know the algorithm
   caches RRSIGs apart from each other, and can lose the ladder. That is not
   the zone's fault, so such a signature is `unsupported`, not `invalid`.

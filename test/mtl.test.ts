@@ -34,8 +34,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { cshake128 } from "../src/cshake.ts";
 import { Ladders, parseMTL, pathFits, rungHash, rungOf } from "../src/mtl.ts";
-import { KeyCache, MAX_HASHED } from "../src/dnssec.ts";
-import { hex } from "../src/wire.ts";
+import { KeyCache, MAX_HASHED, laddersIn } from "../src/dnssec.ts";
+import { type Record, hex } from "../src/wire.ts";
 
 const unhex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (x) =>
     parseInt(x, 16));
@@ -122,6 +122,20 @@ test("ladders are found by their series and their rungs", () => {
 	    .with(path).length, 0);
 	assert.equal(new Ladders(() => [full(paths[0])]).with({ ...path,
 	    right: 3n }).length, 0);
+});
+
+test("a response's ladders are those in its RRSIGs by algorithm 19", () => {
+	const rrsig = (algorithm: number, type = 46) => ({ type, wire:
+	    Uint8Array.from([0, 1, algorithm, 1, ...new Uint8Array(14), 0,
+	    ...full(paths[0])]) }) as unknown as Record;
+	const { path } = parseMTL(paths[7])!;
+	const found = (...rrs: Record[]) => laddersIn(rrs).with(path).length;
+	assert.equal(found(rrsig(19)), 1);
+	assert.equal(found(rrsig(18), rrsig(19), rrsig(19)), 2);
+	assert.equal(found(rrsig(18), rrsig(19, 48),
+	    { type: 46 } as unknown as Record), 0);
+	assert.equal(laddersIn([]).whole, true);
+	assert.equal(laddersIn([], false).whole, false);
 });
 
 test("a malformed signature is refused, whatever its octets", () => {
