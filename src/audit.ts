@@ -1617,14 +1617,22 @@ class Audit {
 	 * Check the signatures over every RRset in a response that zone z
 	 * signs, with z's validated keys. Records the RRsets that held and
 	 * the NSEC and NSEC3 records that can be used as proof.
+	 *
+	 * Given untrusted keys, those that a bogus zone publishes, it only
+	 * reports what is wrong: nothing that they sign is recorded as valid.
 	 */
-	async checkSigs(r: Rec, z: Zone, now: number): Promise<void> {
+	async checkSigs(r: Rec, z: Zone, now: number, untrusted?: DNSKEY[]):
+	    Promise<void> {
 		const m = r.msg;
 		if (m === undefined || r.apart)
 			return;
-		r.valid = new Map();
-		r.nsec = [];
-		r.nsec3 = [];
+		const valid = new Map<string, number>();
+		const nsec: NSEC[] = [], nsec3: NSEC3[] = [];
+		if (untrusted === undefined) {
+			r.valid = valid;
+			r.nsec = nsec;
+			r.nsec3 = nsec3;
+		}
 		const deeper = this.zones.filter((x) => x.parent === z);
 		const sets = rrsets([...m.answer, ...m.authority]);
 		for (const s of sets) {
@@ -1650,7 +1658,8 @@ class Audit {
 				continue;
 			}
 			let good: RRSIG | null = null;
-			let bad = 0, expired = 0, early = 0, unsupported = 0;
+			let bad = 0, early = 0, unsupported = 0;
+			const expired: RRSIG[] = [];
 			const algs = new Set<number>();
 			for (const { sig } of mine) {
 				const w = sigWindow(sig, now);
@@ -1659,10 +1668,11 @@ class Audit {
 					continue;
 				}
 				if (w < 0) {
-					expired++;
+					expired.push(sig);
 					continue;
 				}
-				const keys = z.keys.filter((k) => k.tag === sig.keyTag &&
+				const keys = (untrusted ?? z.keys).filter((k) =>
+				    k.tag === sig.keyTag &&
 				    k.algorithm === sig.algorithm)
 				    .slice(0, this.limits.sameTag);
 				if (keys.length === 0) {
@@ -1695,7 +1705,7 @@ class Audit {
 			}
 			const what = `${nameText(s.owner)} ${typeName(s.type)}`;
 			if (good === null) {
-				if (expired > 0)
+				if (expired.length > 0)
 					this.find("sig-expired", "error", z, `every RRSIG ` +
 					    `over ${what} has expired`, [r]);
 				else if (early > 0)
@@ -1710,10 +1720,19 @@ class Audit {
 					    `${what} verifies`, [r]);
 				continue;
 			}
-			r.valid.set(key(s.owner, s.type), good.labels);
+			valid.set(key(s.owner, s.type), good.labels);
 			if (bad > 0)
 				this.find("sig-invalid", "warning", z, `an RRSIG over ` +
 				    `${what} fails to verify, though another holds`, [r]);
+			if (expired.length > 0) {
+				const by = [...new Set(expired.map((x) => `by key ` +
+				    `${x.keyTag} on ${new Date(x.expiration * 1000)
+				    .toISOString().slice(0, 10)}`))];
+				this.find("sig-expired", "warning", z, `an RRSIG over ` +
+				    `${what} has expired, though another holds: ` +
+				    by.slice(0, 4).join(", ") + (by.length > 4 ?
+				    ` and ${by.length - 4} more` : ""), [r]);
+			}
 			/*
 			 * Warn when less than four days are left, or a quarter of
 			 * the signature's own validity if that is shorter, so that
@@ -1751,13 +1770,13 @@ class Audit {
 				for (const x of s.rrs) {
 					const n = parseNSEC(s.owner, x.wire as Uint8Array);
 					if (n !== null)
-						r.nsec.push(n);
+						nsec.push(n);
 				}
 			if (s.type === T.NSEC3)
 				for (const x of s.rrs) {
 					const n = parseNSEC3(s.owner, x.wire as Uint8Array);
 					if (n !== null)
-						r.nsec3.push(n);
+						nsec3.push(n);
 				}
 		}
 	}
@@ -1776,10 +1795,19 @@ class Audit {
 		const now = this.t.now();
 		for (const z of this.zones) {
 			await this.validateZone(z, now);
+			/*
+			 * A break in the chain is not the only fault a bogus zone
+			 * can have, so its signatures are checked too, against
+			 * the keys that it publishes. One with none is unsigned.
+			 */
+			const untrusted = z.state === "bogus" ? this.allKeys(z)
+			    .filter((k) => (k.flags & 0x0100) && k.protocol === 3) :
+			    undefined;
+			if (z.state !== "secure" && !untrusted?.length)
+				continue;
 			for (const r of this.recs)
-				if (r.zone === z && r.msg !== undefined &&
-				    z.state === "secure")
-					await this.checkSigs(r, z, now);
+				if (r.zone === z && r.msg !== undefined)
+					await this.checkSigs(r, z, now, untrusted);
 		}
 		this.leafState();
 	}

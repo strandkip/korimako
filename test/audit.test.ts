@@ -260,6 +260,48 @@ test("expired signatures are errors", async () => {
 	assert.ok(codes(r).includes("dnskey-unsigned"));
 });
 
+test("a bogus zone's own signatures are still checked", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const ds = [await dsFor("example.test.", keys.other)];
+	const old = await audit({ exampleDS: ds, example: {
+	    inception: now - 40 * 86400, expiration: now - 86400 } });
+	assert.ok(old.findings.some((f) => f.code === "sig-expired" &&
+	    f.severity === "error" && /www\.example\.test\. A /.test(f.message)),
+	    JSON.stringify(old.findings, null, 1));
+	const soon = await audit({ exampleDS: ds, example: {
+	    inception: now - 20 * 86400, expiration: now + 2 * 86400 } });
+	assert.ok(codes(soon).includes("sig-expiring"));
+	/* Good signatures by keys that nothing vouches for change nothing. */
+	const good = await audit({ exampleDS: ds });
+	assert.deepEqual(codes(good), ["dnskey-unsigned", "ds-no-key"]);
+	for (const r of [old, soon, good]) {
+		assert.equal(r.summary.validation, "bogus");
+		assert.deepEqual(r.proofs, []);
+	}
+});
+
+test("a zone with a DS and no keys has no signatures to miss", async () => {
+	const r = await audit({ exampleKeys: null,
+	    exampleDS: [await dsFor("example.test.", keys.other)] });
+	assert.ok(!codes(r).includes("do-ignored"),
+	    JSON.stringify(r.findings, null, 1));
+});
+
+test("an expired RRSIG beside one that holds is a warning", async () => {
+	const now = Math.floor(Date.now() / 1000);
+	const past = await build({ example: { inception: now - 40 * 86400,
+	    expiration: now - 86400 } });
+	const s = past.example.withSigs("www.example.test.", T.A, true)
+	    .find((x) => x.type === T.RRSIG) as RR;
+	const r = await changed((o) => { o.answer.push(s); });
+	assert.equal(r.summary.validation, "secure");
+	const f = r.findings.filter((x) => x.code === "sig-expired");
+	assert.equal(f.length, 1, JSON.stringify(r.findings, null, 1));
+	assert.equal(f[0].severity, "warning");
+	assert.ok(f[0].message.includes(`by key ${keys.example.tag} on ` +
+	    new Date((now - 86400) * 1000).toISOString().slice(0, 10)));
+});
+
 test("signatures about to expire are warnings", async () => {
 	const now = Math.floor(Date.now() / 1000);
 	const r = await audit({ example: { inception: now - 20 * 86400,
