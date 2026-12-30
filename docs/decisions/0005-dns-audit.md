@@ -101,9 +101,7 @@ and written out, reported like the query budget. A finding is cut at
   valid.alg18.dnstest.dev was said to be bogus, because its DS was
   checked with the keys of dnstest.dev, two cuts above.
 - The registry snapshot is made by `tools/registry.ts`, in TypeScript
-  like the rest. A weekly workflow makes it again and, if IANA has
-  changed it, tests the new one and opens a pull request (Joe, 30
-  December 2026; until then it only failed).
+  like the rest, and a weekly workflow fails if IANA has changed it.
 - Each audit's `policy` gives IANA's name and levels for every algorithm
   and digest type it saw, so that whoever shows an audit needs no table
   of their own, and one that is kept says what the registry said that day

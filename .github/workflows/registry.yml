@@ -18,15 +18,9 @@
 # distribute it for any purpose without restriction. The disclaimer
 # above applies to it too.
 
-# Once a week, makes src/registry.ts again and, if IANA, the root hints
-# or Cloudflare's prefixes have changed since, tests the new one and opens
-# a pull request with it.
-#
-# GitHub starts no workflows for what is done with this token, so the tests
-# run here first, and a person has to add the label "review" to have Lumo
-# review it: added here, it would start nothing.
-# "Allow GitHub Actions to create and approve pull requests" has to be on,
-# in the organisation's settings and the repository's.
+# Once a week, regenerates src/registry.ts and fails if IANA, the root
+# hints or Cloudflare's prefixes have changed since the snapshot. On a
+# failure, run `make registry` and open a pull request with the diff.
 
 name: Registry
 
@@ -40,46 +34,11 @@ permissions:
 
 jobs:
   registry:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
-      pull-requests: write
-    env:
-      GH_TOKEN: ${{ github.token }}
-      BRANCH: registry-update
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
         with:
-          node-version: 24
+          node-version: 22
       - run: make registry
-      - id: diff
-        run: |
-          if git diff --quiet src/registry.ts
-          then
-            echo "The snapshot is what IANA has."
-          else
-            git diff src/registry.ts
-            echo "changed=yes" >>"$GITHUB_OUTPUT"
-          fi
-      - if: steps.diff.outputs.changed == 'yes'
-        run: make test
-      - if: steps.diff.outputs.changed == 'yes'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email \
-            "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -q -B "$BRANCH"
-          git commit -q -m "Refresh the registry snapshot" \
-            -m "Made by the weekly Registry workflow, with make registry." \
-            src/registry.ts
-          git push -q --force origin "$BRANCH"
-          open=$(gh pr list --head "$BRANCH" --state open --json number \
-            --jq length)
-          if [ "$open" = 0 ]
-          then
-            gh pr create --head "$BRANCH" --base main \
-              --title "Refresh the registry snapshot" \
-              --body "IANA, the root hints or Cloudflare's prefixes have changed. The Registry workflow made this with \`make registry\`, and the tests pass with it. Read the difference: a changed level changes what dns_audit says. Add the label \`review\` for Lumo's review, which nothing else starts. Merging deploys it."
-          fi
+      - run: git diff --exit-code src/registry.ts
